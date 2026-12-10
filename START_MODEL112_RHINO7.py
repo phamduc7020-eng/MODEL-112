@@ -1,6 +1,6 @@
-﻿#! python 2
+#! python 2
 # -*- coding: utf-8 -*-
-# MODEL112 RC14 standalone launcher; run with Rhino _RunPythonScript.
+# MODEL112 V22 version-aware standalone launcher; run with Rhino _RunPythonScript.
 import os
 import io
 import traceback
@@ -16,6 +16,10 @@ try:
         raise Exception("Missing MODEL112 core: " + filename)
     sc.doc = Rhino.RhinoDoc.ActiveDoc
     form = sc.sticky.get("MODEL_112_MAIN_FORM", None)
+    if form is not None and getattr(form,"r3_code_version",None) != "V22":
+        form.Close()
+        sc.sticky.pop("MODEL_112_MAIN_FORM",None)
+        form = None
     if form is not None and form.Visible:
         form.BringToFront()
     else:

@@ -1,4 +1,4 @@
-﻿# -*- coding: utf-8 -*-
+# -*- coding: utf-8 -*-
 # MODEL 112 - CHƯƠNG TRÌNH TẠO VỎ TÀU THAM SỐ | V21
 # Chương trình tạo vỏ tàu chine tham số hóa cho Rhino 7 / IronPython 2.7 / RunPythonScript.
 #
@@ -25,17 +25,21 @@ import System
 import System.Drawing
 import copy
 import datetime
+import random
+import json
+import hashlib
 import zipfile
+import traceback
 import Eto.Forms as forms
 import Eto.Drawing as drawing
 
 # =============================================================================
 # MODEL 112 V21-R7 - RHINO 7 / RUNPYTHONSCRIPT
 # =============================================================================
-MODEL112_CODE_VERSION = "V21-RC10-R7"
+MODEL112_CODE_VERSION = "V22"
 MODEL112_DATA_SCHEMA_VERSION = 5
 MODEL112_TARGET_RHINO_MAJOR = 7
-MODEL112_RUNTIME_NAME = "Rhino 7 / IronPython 2.7 / RunPythonScript"
+MODEL112_RUNTIME_NAME = "Rhino 7 / IronPython 2.7 / Vessel + Planing + CFD1"
 
 # V19-R6 - nhánh tương thích Rhino 6; giữ nguyên kết cấu và chức năng V19:
 # - Chạy bằng lệnh RunPythonScript với IronPython 2.7.
@@ -1505,6 +1509,11 @@ UI_PARAMETER_SPECS = build_ui_parameter_specs(PARAMS)
 
 
 def sync_research_parameters(params):
+    if getattr(params,"hull_type","vessel")=="planing" and hasattr(params,"planing_r5_strake_count"):
+        params.planing_r5_strake_count=max(0,min(3,int(round(params.planing_r5_strake_count))))
+        bands=int(getattr(params,"planing_r6_band_count",0))
+        params.total_knuckle_count_per_side=(2*bands if bands else 1)+2*params.planing_r5_strake_count
+        return
     if params.link_deadrise_profile:
         params.deadrise_stern_angle = (
             params.deadrise_midship_angle
@@ -13163,7 +13172,7 @@ def hydro_join_open_shell(raw_breps, joined_breps):
 
 class HydroSurfaceSource(object):
     """
-    Nguồn hình học cho thủy tĩnh dạng SURFACE.
+    Nguồn các mặt Brep cho thủy tĩnh. R6 dùng Rhino Volume API trên phần chìm kín.
 
     Không yêu cầu:
     - Join kín;
@@ -13172,7 +13181,7 @@ class HydroSurfaceSource(object):
 
     Dữ liệu chính:
     - raw_breps: các mặt vỏ + vách đuôi đúng theo Chế độ 1.
-    - mesh_triangles: cache tam giác hóa toàn bộ các mặt để tính nhiều mớn nước.
+    - mesh_triangles: cache chỉ dành cho hàm legacy, không là engine Volume chính của R6.
     """
     def __init__(self, raw_breps, hull_line_geometry_records=None,
                  linesplan_brep_count=None, construction_warnings=None):
@@ -17775,7 +17784,7 @@ def hydro_v79_surface_integration_at_draft(
 
 
 
-def hydro_result_quality(result):
+def hydro_result_quality_legacy(result):
     """Cảnh báo rõ khi nước từ mesh có thể che khe hở đường nước NURBS."""
     if result.get("status") == "INVALID":
         return ("INVALID", TEXT_TYPE(result.get("error_message", "")))
@@ -17850,7 +17859,7 @@ def zero_hydrostatic_result(
         "exact_waterline_curve_count": 0
     }
 
-def calculate_hydrostatic_at_draft(
+def calculate_hydrostatic_at_draft_legacy_triangles(
     closed_hull,
     base_params,
     draft_m,
@@ -18165,6 +18174,318 @@ def calculate_hydrostatic_at_draft(
 
 
 
+# -*- coding: utf-8 -*-
+# Injected into the Rhino 7 core; uses only RhinoCommon and existing helpers.
+HYDRO_API_VERSION = "Rhino7_Brep_VolumeMassProperties_R1"
+
+
+def hydro_api_number(value, label, positive=False):
+    number = float(value)
+    if not is_finite_number(number) or (positive and number <= 0.0):
+        raise Exception(u"Giá trị không hợp lệ: %s" % label)
+    return number
+
+
+def hydro_api_tolerance(params):
+    units = hydro_api_number(params.units_per_meter, u"units_per_meter", True)
+    # A declared physical tolerance, never an unbounded Cap/Join retry.
+    tolerance_mm = hydro_api_number(
+        getattr(params, "hydro_api_tolerance_mm", 0.10),
+        u"dung sai Hydro API (mm)", True)
+    if tolerance_mm > 1.0:
+        raise Exception(u"Dung sai Hydro API vượt 1 mm; cần kiểm tra hình học.")
+    return tolerance_mm * units / 1000.0
+
+
+def hydro_api_area_data(brep, require_inertia=False):
+    props = rg.AreaMassProperties.Compute(brep)
+    if props is None:
+        raise Exception(u"Rhino không tính được AreaMassProperties của một mặt.")
+    try:
+        area = hydro_api_number(props.Area, u"diện tích mặt", True)
+        c = props.Centroid
+        centroid = rg.Point3d(float(c.X), float(c.Y), float(c.Z))
+        for value in (centroid.X, centroid.Y, centroid.Z):
+            hydro_api_number(value, u"tâm diện tích")
+        data = {"area": area, "centroid": centroid,
+                "bbox": brep.GetBoundingBox(True)}
+        if require_inertia:
+            inertia = props.CentroidCoordinatesMomentsOfInertia
+            data["ix"] = hydro_api_number(inertia.X, u"Ix đường nước")
+            data["iy"] = hydro_api_number(inertia.Y, u"Iy đường nước")
+            if data["ix"] < 0.0 or data["iy"] < 0.0:
+                raise Exception(u"Mô men quán tính đường nước âm.")
+        return data
+    finally:
+        props.Dispose()
+
+
+def hydro_api_waterplane_data(caps):
+    if not caps:
+        raise Exception(u"Không có mặt đường nước để tính Awp và BM/KM.")
+    items = [hydro_api_area_data(cap, True) for cap in caps]
+    area = sum(item["area"] for item in items)
+    cx = sum(item["area"] * item["centroid"].X for item in items) / area
+    cy = sum(item["area"] * item["centroid"].Y for item in items) / area
+    return {
+        "area": area, "cx": cx, "cy": cy,
+        "ix": sum(item["ix"] + item["area"] *
+                  (item["centroid"].Y - cy) ** 2 for item in items),
+        "iy": sum(item["iy"] + item["area"] *
+                  (item["centroid"].X - cx) ** 2 for item in items),
+        "lwl": max(item["bbox"].Max.X for item in items) -
+               min(item["bbox"].Min.X for item in items),
+        "bwl": max(item["bbox"].Max.Y for item in items) -
+               min(item["bbox"].Min.Y for item in items)
+    }
+
+
+def hydro_api_bbox(brep):
+    box = brep.GetBoundingBox(True)
+    if box is None or not box.IsValid:
+        raise Exception(u"Không xác định được hộp bao của một mặt vỏ.")
+    return box
+
+
+def hydro_api_cut_parts(raw_breps, water_z, tolerance):
+    boxes = [hydro_api_bbox(brep) for brep in raw_breps]
+    xmin = min(box.Min.X for box in boxes)
+    xmax = max(box.Max.X for box in boxes)
+    ymin = min(box.Min.Y for box in boxes)
+    ymax = max(box.Max.Y for box in boxes)
+    margin = max(xmax - xmin, ymax - ymin, tolerance * 100.0) * 0.10
+    plane = rg.Plane(rg.Point3d(0.0, 0.0, water_z), rg.Vector3d.ZAxis)
+    cutter = rg.PlaneSurface(
+        plane, rg.Interval(xmin - margin, xmax + margin),
+        rg.Interval(ymin - margin, ymax + margin)).ToBrep()
+    patches = []
+    try:
+        for index, brep in enumerate(raw_breps):
+            box = boxes[index]
+            # Coincident horizontal faces have zero immersed thickness.
+            if float(box.Min.Z) >= water_z - tolerance:
+                continue
+            if float(box.Max.Z) <= water_z + tolerance:
+                patches.append(brep.DuplicateBrep())
+                continue
+            pieces = brep.Split(cutter, tolerance)
+            if not pieces:
+                raise Exception(u"Split thất bại ở mặt vỏ %d; không bỏ mặt này khỏi phép tính." % index)
+            below = []
+            for piece in pieces:
+                b = hydro_api_bbox(piece)
+                if b.Min.Z >= water_z - tolerance:
+                    continue
+                if b.Max.Z > water_z + tolerance:
+                    raise Exception(u"Mảnh mặt %d vẫn vượt mặt nước sau Split." % index)
+                if not piece.IsValid:
+                    raise Exception(u"Mảnh mặt %d không hợp lệ sau Split." % index)
+                below.append(piece.DuplicateBrep())
+            if not below:
+                raise Exception(u"Không lấy được phần chìm của mặt cắt qua nước %d." % index)
+            patches.extend(below)
+    finally:
+        if cutter is not None:
+            cutter.Dispose()
+    return patches
+
+
+def hydro_api_naked_curves(brep):
+    curves = brep.DuplicateNakedEdgeCurves(True, True)
+    return list(curves or [])
+
+
+def hydro_api_edge_on_water(curve, water_z, tolerance):
+    box = curve.GetBoundingBox(True)
+    return (abs(float(box.Min.Z) - water_z) <= tolerance and
+            abs(float(box.Max.Z) - water_z) <= tolerance)
+
+
+def hydro_api_close_patches(patches, water_z, tolerance):
+    joined = rg.Brep.JoinBreps(patches, tolerance)
+    if not joined or len(joined) != 1:
+        count = len(joined) if joined else 0
+        raise Exception(
+            u"Phần chìm còn %d cụm sau Join. Không lấy riêng cụm lớn nhất; "
+            u"kiểm tra mép ghép và mặt bị trùng." % count)
+    shell = joined[0]
+    if not shell.IsValid:
+        raise Exception(u"Brep phần chìm không hợp lệ sau Join.")
+    edges = hydro_api_naked_curves(shell)
+    off_plane = [edge for edge in edges
+                 if not hydro_api_edge_on_water(edge, water_z, tolerance)]
+    if off_plane:
+        raise Exception(
+            u"Phần chìm có %d mép hở ngoài mặt đường nước; "
+            u"không tự vá các lỗ dưới nước." % len(off_plane))
+    if not edges:
+        raise Exception(u"Không có biên đường nước; kiểm tra mớn nước và nguồn hình học.")
+    loops = rg.Curve.JoinCurves(edges, tolerance)
+    if not loops or any(not loop.IsClosed for loop in loops):
+        raise Exception(u"Đường bao mặt nước chưa kín trong dung sai đã khai báo.")
+    caps = list(rg.Brep.CreatePlanarBreps(loops, tolerance) or [])
+    if not caps or any(not cap.IsValid for cap in caps):
+        raise Exception(u"Không tạo được mặt đường nước phẳng hợp lệ.")
+    sealed = rg.Brep.JoinBreps([shell] + caps, tolerance)
+    if not sealed or len(sealed) != 1:
+        raise Exception(u"Join phần chìm và mặt đường nước không tạo được một Brep.")
+    solid = sealed[0]
+    if not solid.IsValid or not solid.IsSolid or not solid.IsManifold:
+        raise Exception(u"Phần chìm chưa là Brep kín, hợp lệ và manifold.")
+    if hydro_api_naked_curves(solid):
+        raise Exception(u"Brep phần chìm vẫn còn cạnh hở sau khi đóng mặt nước.")
+    if solid.SolidOrientation == rg.BrepSolidOrientation.Inward:
+        solid.Flip()
+    if solid.SolidOrientation != rg.BrepSolidOrientation.Outward:
+        raise Exception(u"Không xác nhận được hướng ngoài của Brep phần chìm.")
+    return solid, caps
+
+
+def hydro_api_mass_data(solid):
+    if not isinstance(solid, rg.Brep) or not solid.IsValid or not solid.IsSolid:
+        raise Exception(u"Volume API chỉ nhận Brep phần chìm kín và hợp lệ.")
+    # This overload exists since Rhino 5 and supports all Rhino 7 service releases.
+    props = rg.VolumeMassProperties.Compute(solid)
+    if props is None:
+        raise Exception(u"Rhino VolumeMassProperties.Compute(Brep) không trả kết quả.")
+    try:
+        volume = hydro_api_number(props.Volume, u"thể tích phần chìm", True)
+        c = props.Centroid
+        centroid = rg.Point3d(float(c.X), float(c.Y), float(c.Z))
+        for value in (centroid.X, centroid.Y, centroid.Z):
+            hydro_api_number(value, u"tâm thể tích")
+        error = hydro_api_number(props.VolumeError, u"sai số số học Volume API")
+        ce = props.CentroidError
+        centroid_error = [abs(float(ce.X)), abs(float(ce.Y)), abs(float(ce.Z))]
+        for value in centroid_error:
+            hydro_api_number(value, u"sai số số học tâm thể tích")
+        return {"volume": volume, "centroid": centroid,
+                "volume_error": abs(error), "centroid_error": centroid_error}
+    finally:
+        props.Dispose()
+
+
+def hydro_api_calculate(source, params, draft_m, density_t_per_m3):
+    units = hydro_api_number(params.units_per_meter, u"đơn vị", True)
+    draft = hydro_api_number(draft_m, u"mớn nước")
+    density = hydro_api_number(density_t_per_m3, u"khối lượng riêng nước", True)
+    if draft < 0.0:
+        raise Exception(u"Mớn nước không được âm.")
+    if draft * units >= float(params.depth):
+        raise Exception(u"Mớn nước tính toán phải nhỏ hơn chiều cao mạn H.")
+    if isinstance(source, HydroSurfaceSource):
+        raw = list(source.raw_breps)
+        warnings = list(getattr(source, "construction_warnings", []))
+    elif isinstance(source, rg.Brep):
+        raw = [source]
+        warnings = []
+    else:
+        raise Exception(u"Nguồn Hydro API phải là HydroSurfaceSource hoặc Brep.")
+    if not raw:
+        raise Exception(u"Nguồn hình học rỗng; không có kết quả thể tích.")
+    if any(not isinstance(b, rg.Brep) or not b.IsValid for b in raw):
+        raise Exception(u"Nguồn có mặt vỏ không hợp lệ; cần sửa trước khi tính.")
+    tol = hydro_api_tolerance(params)
+    baseline = hydro_api_number(params.baseline_z, u"baseline")
+    water_z = baseline + draft * units
+    patches = hydro_api_cut_parts(raw, water_z, tol)
+    if not patches:
+        # Reached only after every source face was classified successfully.
+        result = zero_hydrostatic_result(params, density)
+        result.update({"draft_m": draft, "hydro_method": "rhino_brep_api_dry",
+                       "hydro_api_version": HYDRO_API_VERSION,
+                       "construction_warnings": warnings,
+                       "working_tolerance_mm": tol * 1000.0 / units,
+                       "source_brep_count": len(raw)})
+        return result
+    solid, caps = hydro_api_close_patches(patches, water_z, tol)
+    mass = hydro_api_mass_data(solid)
+    wp = hydro_api_waterplane_data(caps)
+    wetted = sum(hydro_api_area_data(patch)["area"] for patch in patches)
+    volume = mass["volume"]
+    c = mass["centroid"]
+    volume_m3 = volume / units ** 3
+    length_m = hydro_api_number(params.length, u"chiều dài", True) / units
+    beam_m = hydro_api_number(params.beam, u"chiều rộng", True) / units
+    lwl = wp["lwl"] / units
+    bwl = wp["bwl"] / units
+    if lwl <= 0.0 or bwl <= 0.0:
+        raise Exception(u"Kích thước đường nước không hợp lệ.")
+    kb = (c.Z - baseline) / units
+    bmt = wp["ix"] / volume / units
+    bml = wp["iy"] / volume / units
+    if float(sc.doc.ModelAbsoluteTolerance) > tol:
+        warnings.append(u"Dung sai tài liệu lớn hơn dung sai làm việc Hydro API.")
+    result = {
+        "draft_m": draft, "density_t_m3": density,
+        "volume_m3": volume_m3, "displacement_t": density * volume_m3,
+        "lcb_m": c.X / units, "tcb_m": c.Y / units, "kb_m": kb,
+        "awp_m2": wp["area"] / units ** 2,
+        "lcf_m": wp["cx"] / units, "tcf_m": wp["cy"] / units,
+        "lwl_m": lwl, "bwl_m": bwl,
+        "cb": volume_m3 / (lwl * bwl * draft) if draft > 0.0 else 0.0,
+        "cb_lmax": volume_m3 / (length_m * beam_m * draft) if draft > 0.0 else 0.0,
+        "cwp": wp["area"] / units ** 2 / (lwl * bwl),
+        "bmt_m": bmt, "bml_m": bml,
+        "kmt_m": kb + bmt, "kml_m": kb + bml,
+        "wetted_m2": wetted / units ** 2,
+        "wetted_method": "rhino_area_api_wetted_breps",
+        "wetted_patch_count": len(patches),
+        "lcb_percent_L": 100.0 * c.X / units / length_m,
+        "lcf_percent_L": 100.0 * wp["cx"] / units / length_m,
+        "hydro_method": "rhino_brep_volume_api",
+        "hydro_api_version": HYDRO_API_VERSION,
+        "volume_error_m3": mass["volume_error"] / units ** 3,
+        "centroid_error_m": [v / units for v in mass["centroid_error"]],
+        "closed_brep": True, "naked_edge_count": 0,
+        "working_tolerance_mm": tol * 1000.0 / units,
+        "source_brep_count": len(raw), "waterplane_cap_count": len(caps),
+        "waterline_method": "rhino_brep_waterplane_caps",
+        "construction_warnings": warnings
+    }
+    print("Hydro API R1 | T=%.3f m | V=%.9g m3 | naked=0 | tol=%.3f mm" %
+          (draft, volume_m3, result["working_tolerance_mm"]))
+    return result
+
+
+def calculate_hydrostatic_at_draft(closed_hull, base_params, draft_m,
+                                  density_t_per_m3):
+    """Primary Rhino 7 engine. Never falls back to triangle volume."""
+    return v6_enrich_hydro(hydro_api_calculate(closed_hull, base_params, draft_m, density_t_per_m3), base_params)
+
+
+def hydro_result_quality(result):
+    if result.get("status") == "INVALID":
+        return "INVALID", TEXT_TYPE(result.get("error_message", ""))
+    method = result.get("hydro_method", "")
+    if method not in ("rhino_brep_volume_api", "rhino_brep_api_dry"):
+        return hydro_result_quality_legacy(result)
+    notes = list(result.get("construction_warnings", []))
+    if method == "rhino_brep_api_dry":
+        notes.append(u"Không có phần chìm tại cao độ đã xét; tâm nổi không xác định.")
+        return "WARNING", u"; ".join(notes)
+    if not result.get("closed_brep") or result.get("naked_edge_count") != 0:
+        return "INVALID", u"Nguồn Volume API không xác nhận được độ kín."
+    rel = float(result.get("volume_error_m3", 0.0)) / result["volume_m3"]
+    if rel > 1.0e-5:
+        notes.append(u"Sai số số học nội bộ Volume API tương đối lớn: %.6g%%" % (rel * 100.0))
+    if notes:
+        return "WARNING", u"; ".join(notes)
+    return "VALID", u"Rhino Volume API trên Brep phần chìm kín; Awp và S dùng Area API."
+
+
+def hydro_api_export_note(item):
+    status, detail = hydro_result_quality(item)
+    if item.get("hydro_method") not in ("rhino_brep_volume_api", "rhino_brep_api_dry"):
+        return status, detail
+    detail += (u" | Engine=%s | V_error_API=%s m3 | tol=%s mm | faces=%s" %
+               (TEXT_TYPE(item.get("hydro_api_version", "")),
+                TEXT_TYPE(item.get("volume_error_m3", "")),
+                TEXT_TYPE(item.get("working_tolerance_mm", "")),
+                TEXT_TYPE(item.get("source_brep_count", ""))))
+    return status, detail
+
+
 def calculate_hydrostatic_series(
     base_params,
     draft_values_m,
@@ -18174,8 +18495,8 @@ def calculate_hydrostatic_series(
     continue_on_error=False
 ):
     """
-    Dựng các surface vỏ một lần, mesh một lần, sau đó cắt tam giác theo từng
-    mớn nước. Không yêu cầu closed Brep.
+    Dựng các mặt vỏ một lần; Split và khép kín phần chìm theo từng mớn nước.
+    Tính V và tâm nổi bằng Rhino VolumeMassProperties trên Brep kín.
     """
     if not draft_values_m:
         return []
@@ -18496,8 +18817,8 @@ def hydro_export_diagnostic_rows(results):
     """The same technical information as RC7, kept beneath the numeric table."""
     rows = []
     for item in results:
-        status, detail = hydro_result_quality(item)
-        if status == "VALID":
+        status, detail = hydro_api_export_note(item)
+        if status == "VALID" and not item.get("hydro_api_version"):
             continue
         rows.append((
             item.get("draft_m", ""), status,
@@ -18902,6 +19223,10 @@ def build_hull_parameter_signature(params):
         )
 
     for key in keys:
+        if getattr(params,"hull_type","vessel")=="planing" and key in (
+                "planing_r5_show_bulwark","planing_r5_active_strake","planing_r6_active_band",
+                "planing_r7_enabled","planing_r7_lock_forefoot","planing_r7_lock_run","planing_r7_lock_entry_angles"):
+            continue
         try:
             value = getattr(
                 params,
@@ -19598,7 +19923,7 @@ HYDRO_GUIDANCE_TEXT = (
     u"• BMt, KMt: bán kính tâm nghiêng và cao độ metacenter ngang.\n"
     u"• BML, KML: bán kính tâm nghiêng và cao độ metacenter dọc.\n"
     u"• S (m²): diện tích mặt ướt; ưu tiên Brep/NURBS đã Split theo mặt nước, mesh chỉ dùng khi Split thất bại.\n"
-    u"• Engine V20 dùng tích phân signed tetrahedron cho V/LCB/TCB/KB, waterline Brep-Plane cho Awp/LCF/LWL/BWL và lưu closure ratio để chẩn đoán độ khép kín số học.\n\n"
+    u"• Hydro API R1: Split mặt vỏ, Join và đóng biên đường nước; V/LCB/TCB/KB dùng VolumeMassProperties trên Brep kín; Awp và S dùng AreaMassProperties. Không tự chuyển sang tích phân tam giác khi lỗi.\n\n"
     u"Lưu ý\n"
     u"• Kết quả phụ thuộc trực tiếp vào hình học vỏ tại thời điểm tính. Khi thay đổi tham số ở Trang 1, cần tính lại để cập nhật bảng thủy tĩnh.\n"
     u"• File Excel đặt chi tiết kiểm tra kỹ thuật dưới bảng số liệu, cách 5 hàng trống. Cần đối chiếu các ghi chú kỹ thuật trước khi dùng kết quả."
@@ -20171,13 +20496,3858 @@ def v20_export_heatmap_png(file_path, beta_values, alpha_values,
 
 
 
+
+
+# ===== MODEL 112 R5: ONE SHIP TYPE, FOUR SHARED MODES =====
+
+generate_vessel_hull = generate_hull
+build_vessel_ui_parameter_specs = build_ui_parameter_specs
+vessel_parameter_diagnostics = v20_parameter_diagnostics
+vessel_expected_deadrise_at = v20_expected_deadrise_at
+vessel_actual_alpha_from_keel = v20_actual_alpha_from_keel
+
+
+# MIT License
+# 
+# Copyright (c) 2021–2025, Esteban L. Castro-Feliciano
+# 
+# Permission is hereby granted, free of charge, to any person obtaining a copy of this software and associated documentation files (the "Software"), to deal in the Software without restriction, including without limitation the rights to use, copy, modify, merge, publish, distribute, sublicense, and/or sell copies of the Software, and to permit persons to whom the Software is furnished to do so, subject to the following conditions:
+# 
+# The above copyright notice and this permission notice (including the next paragraph) shall be included in all copies or substantial portions of the Software.
+# 
+# THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY, FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM, OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE SOFTWARE.
+
+P112_VERSION="V22"
+P112_SOLVER="Savitsky1964-smooth-wetted2-epsilon0-R3"
+P112_KNOT=1852.0/3600.0
+P112_G=9.80665
+
+
+def p112_number(value, label, minimum=None, maximum=None):
+    try:
+        n = float(value)
+    except (TypeError, ValueError):
+        raise ValueError(u"Cần nhập số: %s" % label)
+    if math.isnan(n) or math.isinf(n):
+        raise ValueError(u"Số không hữu hạn: %s" % label)
+    if minimum is not None and n < minimum:
+        raise ValueError(u"%s phải >= %.9g" % (label, minimum))
+    if maximum is not None and n > maximum:
+        raise ValueError(u"%s phải <= %.9g" % (label, maximum))
+    return n
+
+def p112_validate_mission(m, length_m):
+    out = {"mass_kg": p112_number(m.get("mass_kg"), u"khối lượng đầy tải (kg)", 1.0),
+           "lcg_m": p112_number(m.get("lcg_m"), u"LCG từ đuôi (m)", 0.01, length_m - 0.01),
+           "kg_m": p112_number(m.get("kg_m"), u"KG trên baseline (m)", 0.0),
+           "rho_kg_m3": p112_number(m.get("rho_kg_m3", 1025.0), u"rho (kg/m3)", 900.0, 1200.0),
+           "nu_m2_s": p112_number(m.get("nu_m2_s", 1.19e-6), u"nu (m2/s)", 1e-8, 1e-4),
+           "gm_min_m": p112_number(m.get("gm_min_m", 0.0), u"GM tối thiểu (m)", 0.0),
+           "freeboard_min_m": p112_number(m.get("freeboard_min_m", 0.1), u"mạn khô tối thiểu (m)", 0.0)}
+    speeds = m.get("speeds_kn", [])
+    if not speeds:
+        raise ValueError(u"Cần ít nhất một tốc độ (knot).")
+    out["speeds_kn"] = sorted(set(p112_number(v, u"tốc độ knot", 0.1, 150.0) for v in speeds))
+    if len(out["speeds_kn"]) > 15:
+        raise ValueError(u"Bản R2 giới hạn 15 điểm tốc độ mỗi mẫu.")
+    out["design_speed_kn"] = p112_number(m.get("design_speed_kn"), u"tốc độ thiết kế", 0.1)
+    if not any(abs(out["design_speed_kn"] - v) < 1e-9 for v in out["speeds_kn"]):
+        raise ValueError(u"Dải tốc độ phải có tốc độ thiết kế để xếp hạng.")
+    out["thrust_height_m"] = p112_number(m.get("thrust_height_m", out["kg_m"]),
+                                          u"cao độ đường lực đẩy (m)", -5.0, 20.0)
+    # Scope is explicit: calm water, smooth bare hull, no flap/air/appendage.
+    out["thrust_angle_to_keel_deg"] = 0.0
+    out["surface"] = "smooth_ahr0"
+    out["solver"] = P112_SOLVER
+    return out
+
+def p112_savitsky_state(shape, mission, speed_kn, tau_deg):
+    """Fully wetted chines; epsilon=0. Solve vertical force analytically then moment.
+
+    Same force conventions and smooth friction as OpenPlaning wetted_lengths_type=2.
+    Extrapolated intermediate states are never accepted without the final scope checks.
+    """
+    b, beta = shape["chine_beam_m"], shape["beta_deg"]
+    rho, nu = mission["rho_kg_m3"], mission["nu_m2_s"]
+    U, W = speed_kn*P112_KNOT, mission["mass_kg"]*P112_G
+    tr, br = math.radians(tau_deg), math.radians(beta)
+    ct, st = math.cos(tr), math.sin(tr)
+    cv = U / math.sqrt(P112_G*b)
+    q = 0.5*rho*U*U*b*b
+    wanted = W*ct*ct/q
+    lo, hi = 1e-7, 16.0
+    def cl(lam):
+        c0 = tau_deg**1.1*(0.012*math.sqrt(lam)+0.0055*lam**2.5/(cv*cv))
+        return c0 - 0.0065*beta*c0**0.6
+    if cl(hi) < wanted:
+        raise ValueError(u"Không kẹp được nghiệm chiều dài ướt.")
+    for unused in range(65):
+        mid = (lo+hi)*0.5
+        if cl(mid) < wanted:
+            lo = mid
+        else:
+            hi = mid
+    lam = (lo+hi)*0.5
+    xs = b/math.pi*math.tan(br)/math.tan(tr)
+    lk, lc = lam*b+0.5*xs, lam*b-0.5*xs
+    # The branch used here requires wetted chines. A dry-chine extrapolation is not allowed.
+    if lc <= 0.0:
+        raise ValueError(u"Chine khô: ngoài nhánh bộ tính R2.")
+    s1, s2 = xs*b/(2.0*math.cos(br)), b*lc/math.cos(br)
+    area = s1+s2
+    c0inf = 0.012*tau_deg**1.1*math.sqrt(lam)
+    rad = 1.0-(c0inf-0.0065*beta*c0inf**0.6)/(lam*ct)
+    if rad <= 0.0:
+        raise ValueError(u"Vận tốc đáy trung bình không có nghiệm thực.")
+    vm = U*math.sqrt(rad)
+    rn = vm*lam*b/nu
+    if rn <= 1e5:
+        raise ValueError(u"Reynolds quá thấp cho giả thiết ma sát hiện tại.")
+    cf = 0.075/(math.log10(rn)-2.0)**2
+    rf = 0.5*rho*cf*area*U*U
+    lf = (b/4.0*math.tan(br)*s2+b/6.0*math.tan(br)*s1)/area
+    lift = cl(lam)*q
+    normal = lift/ct
+    lp = lam*b*(0.75-1.0/(5.21*(cv/lam)**2+2.39))
+    resistance = lift*math.tan(tr)+rf*ct
+    thrust = resistance/ct
+    vertical = lift-rf*st+thrust*st-W
+    moment = normal*(lp-mission["lcg_m"])+rf*(lf-mission["kg_m"])
+    moment += thrust*(mission["kg_m"]-mission["thrust_height_m"])
+    side_condition = cv*cv-(lam-0.16*math.tan(br)/math.tan(tr))/(3.0*st)
+    return {"speed_kn": speed_kn, "speed_m_s": U, "R_N": resistance,
+            "PE_kW": resistance*U/1000.0, "trim_deg": tau_deg,
+            "lambda": lam, "Lk_m": lk, "Lc_m": lc, "lcp_m": lp,
+            "wetted_area_m2": area, "Cv": cv, "Rn": rn,
+            "force_residual_rel": abs(vertical)/W,
+            "moment_residual_rel": abs(moment)/(W*shape["length_m"]),
+            "moment_Nm": moment, "side_dry_condition": side_condition,
+            "solver": P112_SOLVER}
+
+def savitsky_equilibrium_core(shape, mission, speed_kn):
+    """Bracket every equilibrium in the declared 2..15 deg trim interval.
+
+    Multiple roots are retained as an ambiguity and never silently optimized away.
+    """
+    p = p112_validate_shape(shape)
+    m = p112_validate_mission(mission, p["length_m"])
+    v = p112_number(speed_kn, u"tốc độ (knot)", 0.1)
+    cv = v*P112_KNOT/math.sqrt(P112_G*p["chine_beam_m"])
+    if not 1.0 <= cv <= 13.0:
+        return {"speed_kn": v, "status": "OUT_OF_SCOPE", "reason": u"Cv ngoài [1; 13]; chưa hỗ trợ vùng chạy chậm/chuyển tiếp."}
+    roots, previous = [], None
+    for i in range(105):
+        tau = 2.0+13.0*i/104.0
+        try:
+            state = p112_savitsky_state(p, m, v, tau)
+        except ValueError:
+            previous = None
+            continue
+        if abs(state["moment_residual_rel"]) <= 1e-11:
+            roots.append(state)
+        elif previous is not None and previous["moment_Nm"]*state["moment_Nm"] < 0.0:
+            a, b = previous["trim_deg"], tau
+            fa = previous["moment_Nm"]
+            for unused in range(55):
+                mid = 0.5*(a+b)
+                q = p112_savitsky_state(p, m, v, mid)
+                if fa*q["moment_Nm"] <= 0.0:
+                    b = mid
+                else:
+                    a, fa = mid, q["moment_Nm"]
+            roots.append(p112_savitsky_state(p, m, v, 0.5*(a+b)))
+        previous = state
+    unique = []
+    for r in roots:
+        if not any(abs(r["trim_deg"]-q["trim_deg"]) < 1e-6 for q in unique):
+            unique.append(r)
+    if len(unique) != 1:
+        return {"speed_kn": v, "status": "NO_UNIQUE_EQUILIBRIUM",
+                "reason": u"Số nghiệm cân bằng trong miền chúi [2;15] độ: %d" % len(unique)}
+    result = unique[0]
+    checks = []
+    if result["lambda"] > 4.0:
+        checks.append(u"lambda > 4")
+    if result["Lk_m"] > p["length_m"]*p["run_ratio"]:
+        checks.append(u"vùng ướt vượt đoạn đáy lăng trụ phía đuôi")
+    if result["side_dry_condition"] < 0.0:
+        checks.append(u"dự báo ướt mạn; bộ tính thân trần R2 chưa mô tả thành phần này")
+    if result["force_residual_rel"] > 1e-7 or result["moment_residual_rel"] > 1e-7:
+        checks.append(u"sai số cân bằng vượt dung sai")
+    if result["R_N"] <= 0.0 or not all(not math.isnan(result[k]) and not math.isinf(result[k])
+                                        for k in ("R_N", "PE_kW", "trim_deg", "Lk_m")):
+        checks.append(u"kết quả số không hợp lệ")
+    result["status"] = "OUT_OF_SCOPE" if checks else "OK"
+    result["reason"] = u"; ".join(checks)
+    return result
+
+def p112_sample_shapes(base, count, seed=112):
+    """M0 plus reproducible Latin-hypercube samples; only shape variables vary."""
+    p = p112_validate_shape(base)
+    count = int(p112_number(count, u"số mẫu", 1, 100))
+    rng = random.Random(int(seed))
+    samples = [("M0", dict(p))]
+    if count == 1:
+        return samples
+    n = count-1
+    axes = [("chine_beam_m", max(0.1, p["chine_beam_m"]*0.90),
+             min(p["beam_m"]*0.97, p["chine_beam_m"]*1.10)),
+            ("beta_deg", max(4.0, p["beta_deg"]-3.0), min(30.0, p["beta_deg"]+3.0)),
+            ("rake_deg", max(5.0, p["rake_deg"]-3.0), min(65.0, p["rake_deg"]+3.0))]
+    values = {}
+    for key, lo, hi in axes:
+        a = [lo+(hi-lo)*(i+rng.random())/n for i in range(n)]
+        rng.shuffle(a)
+        values[key] = a
+    for i in range(n):
+        q = dict(p)
+        q.update((key, values[key][i]) for key, lo, hi in axes)
+        if abs(p.get("beta_mid_deg",p["beta_deg"])-p["beta_deg"]) < 1e-9:
+            q["beta_mid_deg"] = q["beta_deg"]
+        samples.append(("P%03d" % (i+1), q))
+    return samples
+
+def p112_rank_cases(cases, tie_rel=0.005):
+    """Only fully feasible and complete cases; 0.5% is a reporting tie, not calibrated UQ."""
+    valid = []
+    for c in cases:
+        c["rank"], c["tie_group"], c["improvement_pct"] = None, None, None
+        if c.get("status") != "OK" or c.get("geometry_status") != "CLOSED":
+            continue
+        h, m = c.get("hydro", {}), c.get("mission", {})
+        if h.get("status") != "OK" or not m:
+            continue
+        if any(not isinstance(h.get(k), (int, float)) or math.isnan(h[k]) or math.isinf(h[k])
+               for k in ("mass_error_rel", "lcb_error_m", "GM_m", "freeboard_m")):
+            continue
+        expected = m.get("speeds_kn", [])
+        curve = c.get("curve", [])
+        if not expected or len(curve) != len(expected):
+            continue
+        if any(r.get("status") != "OK" for r in curve):
+            continue
+        if any(not isinstance(r.get("R_N"), (int, float)) or r["R_N"] <= 0.0 or
+               math.isnan(r["R_N"]) or math.isinf(r["R_N"]) for r in curve):
+            continue
+        if any(not any(abs(r["speed_kn"]-v) < 1e-9 for r in curve) for v in expected):
+            continue
+        if abs(h.get("mass_error_rel", 1.0)) > 1e-5 or abs(h.get("lcb_error_m", 1.0)) > 1e-4:
+            continue
+        if h.get("GM_m", -1e9) < m.get("gm_min_m", 0.0):
+            continue
+        if h.get("freeboard_m", -1e9) < m.get("freeboard_min_m", 0.0):
+            continue
+        score = next((r["R_N"] for r in curve if abs(r["speed_kn"]-m["design_speed_kn"]) < 1e-9), None)
+        if score is None or score <= 0.0 or math.isnan(score) or math.isinf(score):
+            continue
+        c["objective_R_N"] = score
+        valid.append(c)
+    valid.sort(key=lambda c: (c["objective_R_N"], c["case_id"]))
+    group, anchor, competition_rank = 0, None, 0
+    for i, c in enumerate(valid):
+        if anchor is None or abs(c["objective_R_N"]-anchor) > max(1.0, tie_rel*abs(anchor)):
+            group += 1
+            anchor, competition_rank = c["objective_R_N"], i+1
+        c["rank"], c["tie_group"] = competition_rank, group
+    ref = next((c for c in valid if c["case_id"] == "M0"), None)
+    if ref is not None:
+        signature = json.dumps(ref["mission"], sort_keys=True)
+        for c in valid:
+            if json.dumps(c["mission"], sort_keys=True) == signature:
+                c["improvement_pct"] = 100.0*(ref["objective_R_N"]-c["objective_R_N"])/ref["objective_R_N"]
+    return valid
+
+def p112_payload_signature(shape, mission):
+    s = json.dumps({"shape": shape, "mission": mission, "version": P112_VERSION}, sort_keys=True)
+    return hashlib.sha256(s.encode("utf-8")).hexdigest()
+
+
+# -*- coding: utf-8 -*-
+# Portable R3 geometry. All dimensions here are metres, X aft -> bow.
+R3_VERSION = "V22"
+R3_HULL_TYPE_KEY = "MODEL_112_HULL_TYPE"
+
+
+def r3_shape_defaults():
+    p = dict(length_m=12.3,beam_m=2.763417444665377,depth_m=1.325,
+        chine_beam_m=1.986198093356,beta_deg=math.degrees(math.atan2(.195182382925,.926590839468)),
+        beta_mid_deg=19.7163024606,beta_station_ratio=.5222622422,
+        rake_deg=54.0101737943,run_ratio=.5088470533,forefoot_ratio=.929650908657,
+        chine_join_height_ratio=.713556333632383/1.325,forefoot_tangent_deg=25.,
+        keel_stem_handle_ratio=.65,stem_tip_handle_ratio=.65,knuckle_count=5,
+        stern_height_ratio=0.,bottom_rocker_deg=0.,transom_rake_deg=-12.,
+        chine_stern_factor=1.853181678935/1.986198093356,chine_max_ratio=5.740866646404/12.3,chine_fullness=.55,
+        chine_entry_xy_deg=29.14365363434,chine_entry_xz_deg=7.9407535373,chine_stern_xz_deg=1.09026926974,
+        sheer_stern_height_ratio=1.170392426651/1.325,sheer_stern_factor=2.*1.336882855717/2.763417444665377,
+        sheer_max_ratio=.598467234,sheer_fullness=.55,sheer_entry_xy_deg=48.03748726001,
+        sheer_entry_xz_deg=.732053601112,sheer_stern_xz_deg=.732053601112,sheer_sag_ratio=0.,sheer_sag_position=.50,
+        bottom_keel_offset_deg=0.,bottom_chine_offset_deg=0.,side_chine_offset_deg=0.,
+        side_sheer_offset_deg=0.,section_handle=.20,strake_count=2,strake_bend_ratio=.55,
+        transom_corner_radius_m=.20,bulwark_enabled=1,bulwark_height_aft_m=.05,
+        bulwark_height_bow_m=.05,bulwark_lean_deg=0.)
+    for i,pos in [(1,.34),(2,.64),(3,.82)]:
+        p.update(dict(("strake%d_"%i+k,v) for k,v in dict(position_ratio=pos,width_m=.060,
+            height_m=.008,start_ratio=0.,end_ratio=.88-.04*i,taper_ratio=.10,
+            sweep_ratio=0.,shelf_deg=0.).items()))
+    return p
+
+
+def r3_validate_shape(shape):
+    p = r3_shape_defaults()
+    extra = set(shape)-set(p)
+    if extra:
+        raise ValueError(u"Biến không thuộc R5: %s"%u", ".join(sorted(extra)))
+    p.update(shape)
+    bounds=dict(length_m=(2.,100.),beam_m=(.3,30.),depth_m=(.2,15.),chine_beam_m=(.1,30.),
+        beta_deg=(0.,40.),beta_mid_deg=(0.,55.),beta_station_ratio=(.20,.75),rake_deg=(5.,70.),
+        run_ratio=(.20,.75),forefoot_ratio=(.76,.98),chine_join_height_ratio=(.20,.90),
+        forefoot_tangent_deg=(5.,65.),keel_stem_handle_ratio=(.05,.95),stem_tip_handle_ratio=(.05,.95),
+        stern_height_ratio=(0.,.25),bottom_rocker_deg=(-2.,3.),transom_rake_deg=(-18.,20.),
+        chine_stern_factor=(.60,1.),chine_max_ratio=(.25,.75),chine_fullness=(0.,1.),
+        chine_entry_xy_deg=(5.,70.),chine_entry_xz_deg=(-5.,35.),chine_stern_xz_deg=(-5.,15.),strake_bend_ratio=(.25,.70),
+        sheer_stern_height_ratio=(.50,1.05),sheer_stern_factor=(.65,1.),sheer_max_ratio=(.25,.75),
+        sheer_fullness=(0.,1.),sheer_entry_xy_deg=(5.,75.),sheer_entry_xz_deg=(-5.,18.),
+        sheer_stern_xz_deg=(-7.,7.),sheer_sag_ratio=(-.08,.18),sheer_sag_position=(.2,.75),
+        bottom_keel_offset_deg=(-10.,10.),bottom_chine_offset_deg=(-10.,10.),
+        side_chine_offset_deg=(-18.,18.),side_sheer_offset_deg=(-18.,18.),section_handle=(.1,.24),
+        transom_corner_radius_m=(0.,1.),bulwark_height_aft_m=(0.,1.),bulwark_height_bow_m=(0.,1.),
+        bulwark_lean_deg=(-15.,20.))
+    for i in range(1,4):
+        for key,limits in dict(position_ratio=(.1,.9),width_m=(.01,.25),height_m=(0.,.08),
+                              start_ratio=(0.,.5),end_ratio=(.55,.95),taper_ratio=(.015,.20),
+                              sweep_ratio=(-.10,.10),shelf_deg=(-8.,8.)).items():
+            bounds["strake%d_"%i+key]=limits
+    for key,(lo,hi) in bounds.items():p[key]=p112_number(p[key],key,lo,hi)
+    for key,lo,hi in [("strake_count",0,3),("bulwark_enabled",0,1)]:
+        value=p112_number(p[key],key,lo,hi)
+        if value != int(value):raise ValueError(u"%s phải là số nguyên."%key)
+        p[key]=int(value)
+    p["knuckle_count"]=1+2*p["strake_count"]
+    if not p["chine_beam_m"] < p["beam_m"]:raise ValueError(u"Cần B_C < B_S.")
+    if p["run_ratio"] >= p["forefoot_ratio"]-.06:raise ValueError(u"x_R phải trước F ít nhất 0,06L.")
+    if max(p["chine_max_ratio"],p["sheer_max_ratio"],p["beta_station_ratio"]) >= p["forefoot_ratio"]-.025:
+        raise ValueError(u"Các trạm beta và rộng nhất phải nằm trước F.")
+    if p["transom_corner_radius_m"] >= .35*p["beam_m"]:raise ValueError(u"Bo đuôi quá lớn so với B_S.")
+    last=0.
+    for i in range(1,p["strake_count"]+1):
+        pre="strake%d_"%i;pos=p[pre+"position_ratio"];w=p[pre+"width_m"]/(.5*p["chine_beam_m"])
+        if pos-w*.5 <= last+.025 or pos+w*.5 >= .97:
+            raise ValueError(u"Gân %d chồng gân khác hoặc sát chine/keel; chỉnh vị trí và rộng."%i)
+        last=pos+w*.5
+        if p[pre+"height_m"] > .5*p[pre+"width_m"]:raise ValueError(u"Gân %d: chiều cao cần <= nửa bề rộng."%i)
+        if p[pre+"end_ratio"] <= p[pre+"start_ratio"]+2.*p[pre+"taper_ratio"]:
+            raise ValueError(u"Gân %d không đủ chiều dài để thu hai đầu."%i)
+        if not p["strake_bend_ratio"]+.04 < p[pre+"end_ratio"] < p["forefoot_ratio"]-.025:
+            raise ValueError(u"Gân %d: kết thúc phải sau trạm bắt đầu thu ít nhất 0,04L và trước F ít nhất 0,025L."%i)
+    last=0.
+    for i in range(1,p["strake_count"]+1):
+        pre="strake%d_"%i;pos=p[pre+"position_ratio"]+p[pre+"sweep_ratio"];w=p[pre+"width_m"]/(.5*p["chine_beam_m"])
+        if pos-w*.5<=last+.025 or pos+w*.5>=.97:raise ValueError(u"Gân %d giao nhau khi thu về mũi; giảm dịch ngang."%i)
+        last=pos+w*.5
+    return p
+
+
+def r3_knots(run_ratio):
+    # OpenNURBS stores the full knot vector without its first and last values.
+    return [0.0]*5+[float(run_ratio)]*3+[1.0]*5
+
+
+def r3_greville(run_ratio):
+    full = [0.0]+r3_knots(run_ratio)+[1.0]
+    return [sum(full[i+1:i+6])/5.0 for i in range(9)]
+
+
+def r3_bspline_value(controls,knots,parameter):
+    u = max(0.,min(1.,float(parameter)))
+    if u == 1.:
+        return tuple(controls[-1])
+    U = [knots[0]]+list(knots)+[knots[-1]]
+    degree,n = 5,len(controls)-1
+    k = degree
+    while k < n and u >= U[k+1]:
+        k += 1
+    d = [list(controls[j+k-degree]) for j in range(degree+1)]
+    for r in range(1,degree+1):
+        for j in range(degree,r-1,-1):
+            i = j+k-degree
+            den = U[i+degree-r+1]-U[i]
+            a = (u-U[i])/den if den else 0.
+            d[j] = [(1.-a)*v+a*w for v,w in zip(d[j-1],d[j])]
+    return tuple(d[degree])
+
+
+def r3_mix(a,b,t):
+    return tuple((1.-t)*v+t*w for v,w in zip(a,b))
+
+
+def r3_bell(x, centre):
+    if x <= centre:
+        u = max(0.,x/centre)
+    else:
+        u = max(0.,(1.-x)/(1.-centre))
+    return u*u*(3.-2.*u)
+
+
+def r3_rail_data(shape):
+    p=r3_validate_shape(shape)
+    L,B,H,b=(p[k] for k in ["length_m","beam_m","depth_m","chine_beam_m"])
+    z0,zf,zs=H*p["stern_height_ratio"],H*p["chine_join_height_ratio"],H*p["sheer_stern_height_ratio"]
+    slope=math.tan(math.radians(p["bottom_rocker_deg"]));rake=math.tan(math.radians(p["transom_rake_deg"]))
+    x0=max(0.,-(zs-z0)*rake);xf,xr,xb=[L*p[k] for k in ["forefoot_ratio","run_ratio","beta_station_ratio"]]
+    if not x0<xr<xf or not z0+.03*H<zf<min(zs,H):raise ValueError(u"Cần keel đuôi < F < sheer theo cao độ; x0 < xR < xF.")
+    kz=r5_keel_profile(x0,xr,xf,z0,zf,slope,math.tan(math.radians(p["forefoot_tangent_deg"])))
+    F,tip=(xf,0.,zf),(L,0.,H)
+    stem,hf,ht=r5_convex_stem(F,tip,p["forefoot_tangent_deg"],p["rake_deg"],p["keel_stem_handle_ratio"],p["stem_tip_handle_ratio"])
+    yc=.5*b*p["chine_stern_factor"];zc=z0+yc*math.tan(math.radians(p["beta_deg"]))
+    xc0=x0+(zc-z0)*rake;xsbase=x0+(zs-z0)*rake;xs0=xsbase+p["transom_corner_radius_m"]
+    xc,xs=L*p["chine_max_ratio"],L*p["sheer_max_ratio"]
+    if not min(xc,xb)>xc0+.02*L or xs<=xs0+.02*L or zc>=zs:raise ValueError(u"Các trạm khống chế phải nằm trước mũi và sau transom; chine phải dưới sheer.")
+    cy=r4_width_curve(xc0,xc,xf,yc,.5*b,p["chine_entry_xy_deg"],p["chine_fullness"])
+    sy=r4_width_curve(xs0,xs,L,.5*B*p["sheer_stern_factor"],.5*B,p["sheer_entry_xy_deg"],p["sheer_fullness"])
+    # Only measured beta stations constrain chine Z. Repeatedly imposing keel+Y*tan(beta)
+    # at every keel knot creates an unwanted dip when the chine narrows before keel rise.
+    zm=r4_scalar_at(kz,xb)[0]+r4_scalar_at(cy,xb)[0]*math.tan(math.radians(p["beta_mid_deg"]))
+    s1,s2=(zm-zc)/(xb-xc0),(zf-zm)/(xf-xb)
+    dm=2.*s1*s2/(s1+s2) if s1*s2>0. else 0.
+    de=math.tan(math.radians(p["chine_entry_xz_deg"]))
+    prism=abs(p["chine_stern_factor"]-1.)<1e-9 and abs(p["beta_mid_deg"]-p["beta_deg"])<1e-9 and xr<xc and xb<xr
+    if prism:
+        zr=r4_scalar_at(kz,xr)[0]+.5*b*math.tan(math.radians(p["beta_deg"]))
+        cnodes=[(xc0,zc,slope,0.),(xb,zm,slope,0.),(xr,zr,slope,0.),(xf,zf,de,0.)]
+    else:cnodes=[(xc0,zc,math.tan(math.radians(p["chine_stern_xz_deg"])),0.),(xb,zm,dm,0.),(xf,zf,de,0.)]
+    cz=r4_scalar(cnodes)
+    front=cz[-1][2]
+    if zf>=cnodes[-2][1] and any(front[i+1][0]<front[i][0]-1e-9 for i in range(5)):
+        maximum=math.degrees(math.atan(2.5*(zf-cnodes[-2][1])/(xf-cnodes[-2][0])))
+        raise ValueError(u"Chine XZ quay ngược cao độ; giảm góc vào XZ (giới hạn gần %.2f°) hoặc chỉnh z_F/beta_M."%maximum)
+    xsg=xs0+(L-xs0)*p["sheer_sag_position"];chord=(H-zs)/(L-xs0)
+    zsg=zs+(H-zs)*p["sheer_sag_position"]-H*p["sheer_sag_ratio"]
+    sz=r4_scalar([(xs0,zs,math.tan(math.radians(p["sheer_stern_xz_deg"])),0.),(xsg,zsg,chord,0.),
+                  (L,H,math.tan(math.radians(p["sheer_entry_xz_deg"])),0.)])
+    defs=[(x0,xf,None,kz),(xc0,xf,cy,cz),(xs0,L,sy,sz)]
+    breaks=[0.,.65,1.]
+    for start,end,yy,zz in defs:
+        for curve in [yy,zz]:
+            if curve:
+                for a,b_,unused in curve:breaks.extend([(a-start)/(end-start),(b_-start)/(end-start)])
+    for i in range(1,p["strake_count"]+1):
+        pre="strake%d_"%i
+        for f in [p[pre+"start_ratio"],p[pre+"start_ratio"]+p[pre+"taper_ratio"],
+                  p[pre+"end_ratio"]-p[pre+"taper_ratio"],p[pre+"end_ratio"]]:
+            t=(L*f-xc0)/(xf-xc0)
+            if 0.<t<1.:breaks.append(t)
+        for j in [1,2,3]:
+            for f in ([p[pre+"start_ratio"]+p[pre+"taper_ratio"]*j/4.] if p[pre+"start_ratio"]>0. else [])+[p[pre+"end_ratio"]-p[pre+"taper_ratio"]*j/4.]:
+                t=(L*f-xc0)/(xf-xc0)
+                if 0.<t<1.:breaks.append(t)
+    clean=[]
+    for t in sorted(breaks):
+        t=max(0.,min(1.,t))
+        if not clean or t-clean[-1]>1e-6:clean.append(t)
+    breaks=clean
+    def fun(definition):
+        start,end,yy,zz=definition;h=end-start
+        def at(t):
+            x=start+h*t;y,dy,ddy=(0.,0.,0.) if yy is None else r4_scalar_at(yy,x);z,dz,ddz=r4_scalar_at(zz,x)
+            return (x,y,z),(h,h*dy,h*dz),(0.,h*h*ddy,h*h*ddz)
+        return at
+    master,chine,sheer=[r4_curve_from_function(breaks,fun(v)) for v in defs]
+    # Every strake is evaluated on one X=constant section. Its straight aft
+    # part has constant Y and width in metres, independent of chine narrowing.
+    def bottom_at(x,y):
+        width=r5_scalar_extended(cy,x)[0];height=r5_scalar_extended(cz,x)[0];keel=r5_scalar_extended(kz,x)[0]
+        if width<=1e-10:return (x,0.,keel)
+        if y < -1e-8 or y>width+1e-8:raise ValueError(u"Gân vượt khỏi đáy tại X=%.3f m; giảm vị trí/rộng hoặc cho thu sớm hơn."%x)
+        f=max(0.,min(1.,y/width))
+        if abs(p["bottom_keel_offset_deg"])+abs(p["bottom_chine_offset_deg"])<1e-12 and abs(p["section_handle"]-.2)<1e-12:
+            return (x,y,keel+(height-keel)*f)
+        row=r4_section_row((x,0.,keel),(x,width,height),p,True);lo,hi=0.,1.
+        for unused in range(32):
+            mid=.5*(lo+hi)
+            if r4_bezier(row,mid)[1]<y:lo=mid
+            else:hi=mid
+        return r4_bezier(row,.5*(lo+hi))
+    def strake_at_x(x,i,outer):
+        pre="strake%d_"%i;bend=L*p["strake_bend_ratio"];end=L*p[pre+"end_ratio"]
+        width=r5_scalar_extended(cy,x)[0];bend_width=r4_scalar_at(cy,bend)[0]
+        blend=r5_smooth((x-bend)/(end-bend))
+        f=p[pre+"position_ratio"]
+        center=(1.-blend)*f*.5*p["chine_beam_m"]+blend*(f+p[pre+"sweep_ratio"])*width
+        w=p[pre+"width_m"]*((1.-blend)+blend*width/bend_width)
+        inner=bottom_at(x,center-.5*w);v=bottom_at(x,center+(.5 if outer else -.5)*w)
+        if outer:
+            target=inner[2]-p[pre+"height_m"]+w*math.tan(math.radians(p[pre+"shelf_deg"]))
+            v=(x,v[1],v[2]+r5_strake_fade(p,i,x)*(target-v[2]))
+        return v
+    origins={}
+    for i in range(1,p["strake_count"]+1):
+        for outer in [False,True]:
+            xa=x0
+            for unused in range(30):xa=x0+(strake_at_x(xa,i,outer)[2]-z0)*rake
+            if abs(xa-x0-(strake_at_x(xa,i,outer)[2]-z0)*rake)>1e-9 or xa< -1e-8:
+                raise ValueError(u"Gân %d không cắt đúng mặt phẳng transom."%i)
+            origins[(i,outer)]=xa
+            pre="strake%d_"%i
+            positions=[L*p["strake_bend_ratio"],L*p[pre+"start_ratio"],L*p[pre+"end_ratio"]]
+            for j in range(1,5):
+                positions.append(L*(p[pre+"end_ratio"]-p[pre+"taper_ratio"]*j/4.))
+                if p[pre+"start_ratio"]>0.:positions.append(L*(p[pre+"start_ratio"]+p[pre+"taper_ratio"]*j/4.))
+            for curve in [cy,cz,kz]:
+                for a,b_,unused in curve:positions.extend([a,b_])
+            breaks.extend((x-xa)/(xf-xa) for x in positions if xa<x<xf)
+    clean=[]
+    for t in sorted(breaks):
+        if not clean or t-clean[-1]>1e-6:clean.append(t)
+    breaks=clean
+    master,chine,sheer=[r4_curve_from_function(breaks,fun(v)) for v in defs]
+    rails=[("KeelEdge",master)];feature_ranges={}
+    for i in range(1,p["strake_count"]+1):
+        for outer in [False,True]:
+            xa=origins[(i,outer)]
+            controls=r5_sample_curve(breaks,lambda t,i=i,outer=outer,xa=xa:strake_at_x(xa+(xf-xa)*t,i,outer))
+            controls[-1]=F
+            name="Chine_Strake_%02d_%s"%(i,"Outer" if outer else "Inner")
+            rails.append((name,controls))
+            feature_ranges[name]=(max(xa,L*p["strake%d_start_ratio"%i]),L*p["strake%d_end_ratio"%i])
+    rails.extend([("Chine_01_Lower",chine),("Sheer",sheer)])
+    knots=r4_knots(breaks)
+    for name,cps in rails:
+        if any(cps[i+1][0]<cps[i][0]-1e-7 for i in range(len(cps)-1)):raise ValueError(u"%s quay ngược X."%name)
+        for i in range(101):
+            x,y,z=r3_bspline_value(cps,knots,i/100.)
+            if y< -1e-7 or y>.5*B+1e-6 or z<z0-.15*H or z>max(H,zs)+1e-6:raise ValueError(u"%s vượt bao; chỉnh độ đầy/gân/góc."%name)
+    for i in range(101):
+        t=i/100.;c=r3_bspline_value(chine,knots,t);s=r3_curve_point_at_x(sheer,knots,c[0])
+        if c[0]>=sheer[0][0] and (s[1]<c[1]-1e-7 or s[2]<c[2]-1e-7):raise ValueError(u"Chine và sheer đảo thứ tự.")
+    data=dict(shape=p,knots=knots,breaks=breaks,master_body=master,stem_controls=stem,stem_start=F,
+        stem_tip=tip,rails=rails,run_x_m=xr,main_chine_index=1+2*p["strake_count"],
+        stem_handles_m=[hf,ht],transom_x0=x0,transom_sheer_base_x=xsbase,feature_ranges=feature_ranges)
+    data["feature_rails"]=[]
+    for name,cps in rails[1:]:
+        if name in feature_ranges:
+            clipped,ck=r5_clip_rail(data,cps,*feature_ranges[name])
+            data["feature_rails"].append((name,clipped,ck))
+        else:data["feature_rails"].append((name,cps,knots))
+    return data
+
+
+def r3_panel_grids(shape,half=False,deck=True,transom=True):
+    d=r3_rail_data(shape);p=d["shape"];rails=d["rails"];br=d["breaks"];mi=d["main_chine_index"]
+    R=p["transom_corner_radius_m"];panels=[];outlines=[]
+    def add(name,net,family,side,order_u=6,knots=None,role=None):
+        q=dict(name=name,grid=[[(x,side*y,z) for x,y,z in row] for row in net],family=family,side=side,
+               order_u=order_u,order_v=len(net[0]),knots_u=d["knots"] if knots is None else knots,role=role or family)
+        panels.append(q);return q
+    # Create the starboard nets once and mirror exact coordinates.
+    body=[]
+    for i in range(len(rails)-1):
+        a,b=rails[i][1],rails[i+1][1];bottom=i<mi
+        def row(t,a=a,b=b,bottom=bottom):
+            va,vb=r4_nurbs_jet(a,br,t)[0],r4_nurbs_jet(b,br,t)[0]
+            base=r4_section_row(va,vb,p,bottom)
+            if not bottom and R>0.:
+                smooth=[0.,0.,.3,.7,1.,1.]
+                for j in range(6):
+                    x,y,z=base[j]
+                    base[j]=(x+R*(1.-t)*(smooth[j]-j/5.),y,z)
+            start=r4_section_row(a[0],b[0],p,bottom)
+            rake=math.tan(math.radians(p["transom_rake_deg"]));z0=p["depth_m"]*p["stern_height_ratio"]
+            weights=[0.,0.,.3,.7,1.,1.]
+            for j in range(6):
+                sx,sy,sz=start[j]
+                original=sx+(0. if bottom else R*(weights[j]-j/5.))
+                desired=d["transom_x0"]+(sz-z0)*rake+(0. if bottom else R*weights[j])
+                x,y,z=base[j];base[j]=(x+(1.-t)*(desired-original),y,z)
+            if bottom:return base
+            if t>.65:
+                w=r5_smooth((t-.65)/.35);endline=[r3_mix(a[-1],b[-1],j/5.) for j in range(6)]
+                base=[tuple(v[k]+w*(f[k]-e[k]) for k in range(3)) for v,f,e in zip(base,d["stem_controls"],endline)]
+            if t==0.:
+                rake=math.tan(math.radians(p["transom_rake_deg"]));z0=p["depth_m"]*p["stern_height_ratio"]
+                base=[(d["transom_x0"]+(z-z0)*rake+R*[0.,0.,.3,.7,1.,1.][j],y,z) for j,(x,y,z) in enumerate(base)]
+            if t==1.:base=list(d["stem_controls"])
+            return base
+        net=r5_loft_net(d,a,b,row)
+        if bottom:net[-1]=[d["stem_start"]]*6
+        else:net[-1]=list(d["stem_controls"])
+        body.append(("bottom_band_%02d"%i if bottom else "side",net))
+    side_row=body[-1][1][0]
+    side_derivatives=[tuple(5.*(b[k]-a[k])/br[1] for k in range(3)) for a,b in zip(side_row,body[-1][1][1])]
+    corner=r5_corner_arc(side_row,R,side_derivatives) if R>0. else None
+    # All cap boundary pieces share one fan point chosen inside their visibility kernel.
+    transom_rows=[list(net[0]) for name,net in body]
+    if corner:transom_rows[-1]=list(corner[-1])
+    sheer=rails[-1][1];center=[]
+    for i,point in enumerate(sheer):
+        # X is affine, so its Greville coordinate gives the exact point on the centre deck rail.
+        t=(point[0]-sheer[0][0])/(sheer[-1][0]-sheer[0][0])
+        center.append((point[0]-R*(1.-t),0.,point[2]))
+    top_line=[r3_mix(transom_rows[-1][-1],center[0],j/5.) for j in range(6)]
+    cap_rows=transom_rows+[top_line]
+    cap_z=r5_cap_center(cap_rows) if transom else 0.
+    cap_point=(d["transom_x0"]+(cap_z-p["depth_m"]*p["stern_height_ratio"])*math.tan(math.radians(p["transom_rake_deg"])),0.,cap_z)
+    # Deck is split along the corner so all stern edges have identical parameterized neighbours.
+    deck_nets=[]
+    if deck:
+        if corner:
+            arc=[row[-1] for row in reversed(corner)]
+            rear=[r3_mix(center[0],arc[0],j/5.) for j in range(6)]+arc[1:]
+            split=(sheer[0][1]-R)/sheer[0][1]
+            split=max(.1,min(.95,split))
+            vcoords=[split*j/5. for j in range(6)]+[split+(1.-split)*j/5. for j in range(1,6)]
+            def row(t):
+                a,b=r4_nurbs_jet(center,br,t)[0],r4_nurbs_jet(sheer,br,t)[0]
+                original=[r3_mix(center[0],sheer[0],v) for v in vcoords]
+                return [tuple(r3_mix(a,b,v)[k]+(1.-t)*(rear[j][k]-original[j][k]) for k in range(3)) for j,v in enumerate(vcoords)]
+            allnet=r5_loft_net(d,center,sheer,row)
+            deck_nets=[("deck_inner",[r[:6] for r in allnet]),("deck_outer",[r[5:] for r in allnet])]
+        else:
+            deck_nets=[("deck",r5_loft_net(d,center,sheer,lambda t:[r3_mix(r4_nurbs_jet(center,br,t)[0],r4_nurbs_jet(sheer,br,t)[0],j/5.) for j in range(6)]))]
+    for side in ([1] if half else [1,-1]):
+        for name,net in body:add(name+("_STB" if side>0 else "_PORT"),net,"hull",side,role="bottom" if name.startswith("bottom") else "side")
+        if corner:add("aft_corner_%s"%side,corner,"hull",side,knots=[0.]*5+[1.]*5,role="corner")
+        for name,net in deck_nets:add(name+"_%s"%side,net,"deck",side)
+        if transom:
+            for i,outer in enumerate(cap_rows):add("transom_%s_%s"%(side,i),[[cap_point]*len(outer),outer],"transom",side,2,[0.,1.])
+    d["transom_boundary"]=transom_rows
+    d["corner_net"]=corner
+    return d,panels
+
+
+def r3_curve_point_at_x(controls,knots,x):
+    if x <= controls[0][0]:
+        return tuple(controls[0])
+    if x >= controls[-1][0]:
+        return tuple(controls[-1])
+    guess = (x-controls[0][0])/(controls[-1][0]-controls[0][0])
+    point = r3_bspline_value(controls,knots,guess)
+    if abs(point[0]-x) < 1e-10:
+        return point
+    lo,hi = 0.,1.
+    for unused in range(50):
+        t = (lo+hi)*.5
+        if r3_bspline_value(controls,knots,t)[0] < x:
+            lo = t
+        else:
+            hi = t
+    return r3_bspline_value(controls,knots,(lo+hi)*.5)
+
+
+def r3_master_point_at_x(data,x):
+    if x <= data["stem_start"][0]:
+        return r3_curve_point_at_x(data["master_body"],data["knots"],x)
+    return r4_stem_at_x(data["stem_controls"],x)
+
+
+def r3_physics_scope(shape):
+    p=r3_validate_shape(shape);reasons=[]
+    if not 4.<=p["beta_deg"]<=30.:reasons.append(u"beta ngoài miền đối chiếu [4;30] độ")
+    if p["strake_count"]:reasons.append(u"có gân rẽ nước; Savitsky cơ bản chưa mô tả hiệu quả gân")
+    if abs(p["beta_mid_deg"]-p["beta_deg"])>1e-8:reasons.append(u"đáy warped beta biến thiên")
+    for key,label in [("bottom_rocker_deg",u"rocker"),("transom_rake_deg",u"transom nghiêng"),
+                      ("stern_height_ratio",u"baseline keel đuôi"),("bottom_keel_offset_deg",u"đáy cong tại keel"),
+                      ("bottom_chine_offset_deg",u"đáy cong tại chine"),("transom_corner_radius_m",u"bo góc transom")]:
+        if abs(p[key])>1e-9:reasons.append(label)
+    if abs(p["chine_stern_factor"]-1.)>1e-9:reasons.append(u"chine thu ở đuôi")
+    return reasons
+
+
+# -*- coding: utf-8 -*-
+R3_ATTRS = {
+    "run_ratio":"planing_run_ratio", "knuckle_count":"total_knuckle_count_per_side",
+    "stern_height_ratio":"stern_height_ratio", "chine_join_height_ratio":"planing_chine_join_height_ratio",
+    "chine_stern_factor":"lower_chine_stern_beam_factor", "chine_sag_ratio":"planing_chine_sag_ratio",
+    "chine_fullness":"planing_chine_fullness", "chine_entry_xy_deg":"planing_chine_entry_xy_deg",
+    "chine_entry_xz_deg":"planing_chine_entry_xz_deg", "chine_handle_ratio":"planing_chine_handle_ratio",
+    "sheer_stern_height_ratio":"sheer_stern_height_ratio", "sheer_sag_ratio":"sheer_sag_depth_ratio",
+    "sheer_sag_position":"sheer_sag_position_ratio", "sheer_stern_factor":"sheer_stern_beam_factor",
+    "sheer_fullness":"planing_sheer_fullness", "sheer_entry_xy_deg":"planing_sheer_entry_xy_deg",
+    "sheer_entry_xz_deg":"planing_sheer_entry_xz_deg", "sheer_handle_ratio":"planing_sheer_handle_ratio",
+    "keel_stem_handle_ratio":"planing_keel_stem_handle_ratio", "bottom_rocker_deg":"planing_bottom_rocker_deg",
+    "transom_rake_deg":"transom_rake_angle", "bottom_bow_bulge":"planing_bottom_bow_bulge",
+    "side_body_bulge":"lower_side_body_bulge_ratio", "side_bow_bulge":"lower_side_bow_bulge_ratio",
+    "upper1_height_fraction":"planing_upper1_height_fraction", "upper1_side_fraction":"planing_upper1_side_fraction",
+    "upper2_height_fraction":"planing_upper2_height_fraction", "upper2_side_fraction":"planing_upper2_side_fraction"}
+
+
+def r3_is_planing(params):
+    return getattr(params,"hull_type","vessel") == "planing"
+
+
+def r3_shape_from_params(params):
+    q=r3_shape_defaults();u=float(params.units_per_meter)
+    for key,attr,label,lo,hi,step,unit,group,dec,tip in R4_FIELDS:
+        value=float(getattr(params,attr,q[key]))
+        if attr in ("length","beam","depth"):value/=u
+        if key in ("sheer_stern_height_ratio","chine_join_height_ratio"):value/=float(params.depth)/u
+        q[key]=value
+    q["bulwark_enabled"]=int(bool(getattr(params,"planing_r5_bulwark_enabled",True)))
+    if getattr(params,"planing_r4_link_beta",False):q["beta_mid_deg"]=q["beta_deg"]
+    return r3_validate_shape(q)
+
+
+def r3_params_from_shape(shape,template=None):
+    q=r3_validate_shape(shape);p=copy.deepcopy(template) if template is not None else HullParameters()
+    p.hull_type,p.link_deadrise_profile="planing",False
+    u=float(p.units_per_meter)
+    for key,attr,label,lo,hi,step,unit,group,dec,tip in R4_FIELDS:
+        value=q[key]
+        if key in ("sheer_stern_height_ratio","chine_join_height_ratio"):value*=q["depth_m"]
+        if attr in ("length","beam","depth"):value*=u
+        setattr(p,attr,value)
+    p.total_knuckle_count_per_side=q["knuckle_count"]
+    p.planing_r5_bulwark_enabled=bool(q["bulwark_enabled"])
+    p.planing_r5_show_bulwark=True
+    p.planing_r5_active_strake=1
+    p.keel_width,p.keel_width_ratio=0.,0.
+    p.lower_chine_max_beam_ratio=q["chine_beam_m"]/q["beam_m"]
+    p.lower_chine_bow_end_height=q["chine_join_height_ratio"]*p.depth
+    p.deadrise_stern_angle,p.deadrise_bow_angle=q["beta_deg"],q["beta_mid_deg"]
+    p.planing_r4_link_beta=abs(q["beta_deg"]-q["beta_mid_deg"])<1e-9
+    p.bow_rake_slider_min,p.bow_rake_slider_max=5.,70.
+    p.deadrise_slider_min,p.deadrise_slider_max=0.,40.
+    p.show_bow_fairing_sections,p.bow_fairing_section_count=False,0
+    return p
+
+
+def r3_default_params(hull_type="vessel"):
+    p=HullParameters();p.hull_type="vessel"
+    if hull_type=="planing":
+        p=r3_params_from_shape(r3_shape_defaults(),p);p.draft=.45*p.units_per_meter;p.body_station_count=11
+        p.survey_default_deadrise_values=[14.,16.,18.,20.,22.]
+        p.survey_default_bow_rake_values=[46.,48.,50.,52.,54.]
+    return p
+
+
+def build_ui_parameter_specs(params):
+    if not r3_is_planing(params):return build_vessel_ui_parameter_specs(params)
+    out=[];active=int(getattr(params,"planing_r5_active_strake",1));count=int(getattr(params,"planing_r5_strake_count",0))
+    active=max(1,min(max(1,count),active))
+    for key,attr,label,lo,hi,step,unit,group,dec,tip in R4_FIELDS:
+        if key.startswith("strake") and key[6:7].isdigit():
+            number=int(key[6])
+            if number>count or number!=active:continue
+            label=u"Gân %d — %s"%(number,label)
+        spec=ParameterSpec(attr,label,lo,hi,step,unit,group,dec,
+                           float(params.units_per_meter) if attr in ("length","beam","depth") else 1.,tip)
+        spec.section=(u"Gân %d đang chỉnh"%active if key.startswith("strake") and key[6:7].isdigit() else
+                      u"Mạn giả" if key.startswith("bulwark") else
+                      u"Chine chính và đáy" if group=="Chine and Sheer" else
+                      u"Tham số đường chuẩn")
+        out.append(spec)
+    spec=ParameterSpec("draft",u"Mớn nước tĩnh T",0.,10.,.01,u"m","Dimensions",3,float(params.units_per_meter),u"Chỉ là điều kiện thủy tĩnh; không dùng để ép hình học vỏ.")
+    spec.section=u"Điều kiện thủy tĩnh";out.append(spec)
+    spec=ParameterSpec("body_station_count",u"Số sườn chia đều",3.,31.,1.,u"sườn","Method",0,1.,u"Chỉ đổi khung/điểm xuất; không làm đổi mặt. Trạm quan trọng được cộng thêm.")
+    spec.section=u"Khung và kiểm tra";out.append(spec)
+    return out
+
+
+def v20_parameter_diagnostics(params):
+    if not r3_is_planing(params):return vessel_parameter_diagnostics(params)
+    items=[]
+    try:
+        q=r3_shape_from_params(params);report=r4_line_report(q)
+        if not report["line_constraints_pass"]:raise ValueError(u"Đường hình có điểm đổi cong không mong muốn; xem QA.")
+        if not 0.<=float(params.draft)<float(params.depth):raise ValueError(u"Cần 0 <= T < cao sheer chính H_F.")
+        reasons=report["savitsky_scope_reasons"]
+        if reasons:
+            v20_add_diagnostic(items,"WARNING",u"Phạm vi Savitsky",u"R5",u"; ".join(reasons))
+            return "WARNING",items
+        v20_add_diagnostic(items,"VALID",u"Đường",u"R5",u"QA đường đạt; dùng kiểm tra kín vỏ native để kiểm tra mặt.")
+        return "VALID",items
+    except Exception as error:
+        v20_add_diagnostic(items,"INVALID",u"Hình học",u"R5",TEXT_TYPE(error));return "INVALID",items
+
+
+# -*- coding: utf-8 -*-
+def r3_curve(controls,knots,units=1.,baseline=0.):
+    order=len(knots)-len(controls)+2
+    c=rg.NurbsCurve(3,False,order,len(controls))
+    for i,(x,y,z) in enumerate(controls):
+        point=rg.Point3d(x*units,y*units,z*units+baseline)
+        if hasattr(c.Points,"SetPoint"):c.Points.SetPoint(i,point)
+        else:c.Points[i]=rg.Point4d(point.X,point.Y,point.Z,1.)
+    for i,v in enumerate(knots):c.Knots[i]=v
+    if not c.IsValid:raise ValueError(u"Đường NURBS R5 không hợp lệ.")
+    return c
+
+
+def r3_surface(panel,units=1.,baseline=0.):
+    grid = panel["grid"]
+    s = rg.NurbsSurface.Create(3,False,panel["order_u"],panel["order_v"],len(grid),len(grid[0]))
+    for i,row in enumerate(grid):
+        for j,(x,y,z) in enumerate(row):
+            point = rg.Point3d(x*units,y*units,z*units+baseline)
+            if hasattr(s.Points,"SetPoint"):
+                s.Points.SetPoint(i,j,point)
+            else:
+                s.Points[i,j] = rg.Point4d(point.X,point.Y,point.Z,1.)
+    for i,v in enumerate(panel["knots_u"]):
+        s.KnotsU[i] = v
+    for i in range(s.KnotsV.Count):
+        s.KnotsV[i] = 0. if i < panel["order_v"]-1 else 1.
+    if not s.IsValid:
+        raise ValueError(u"Panel %s không hợp lệ." % panel["name"])
+    return s
+
+
+def r3_master_curve(data,units=1.,baseline=0.,side=0):
+    body = r3_curve(data["master_body"],data["knots"],units,baseline)
+    stem = r3_curve(data["stem_controls"],[0.]*5+[1.]*5,units,baseline)
+    combined = rg.PolyCurve()
+    if not combined.Append(body) or not combined.Append(stem) or not combined.IsValid:
+        raise ValueError(u"Không nối được keel-stem cong đến Lmax.")
+    return combined
+
+
+def p112_build_geometry(shape, half=False, deck=True, transom=True, join=True):
+    data,nets = r3_panel_grids(shape,half,deck,transom)
+    pairs = [(p,r6_panel_brep(p)) for p in nets]
+    if any(b is None or not b.IsValid for p,b in pairs):
+        raise ValueError(u"Có mặt vỏ Planing không hợp lệ.")
+    # Return hull first so the existing lines-plan engine excludes deck/transom cuts.
+    pairs.sort(key=lambda item: {"hull":0,"transom":1,"deck":2}[item[0]["family"]])
+    panels = [b for p,b in pairs]
+    joined = list(rg.Brep.JoinBreps(panels,.0001) or []) if join else []
+    solid = joined[0] if len(joined) == 1 else None
+    closed = bool(solid is not None and solid.IsValid and solid.IsSolid and solid.IsManifold)
+    if closed and solid.SolidOrientation == rg.BrepSolidOrientation.Inward:
+        solid.Flip()
+    if closed and solid.SolidOrientation != rg.BrepSolidOrientation.Outward:
+        closed = False
+    curves = [("Keel",r3_master_curve(data))]
+    for name,controls,feature_knots in data["feature_rails"]:
+        for side in ([1] if half else [1,-1]):
+            cps = [(x,side*y,z) for x,y,z in controls]
+            curves.append((name+("_STB" if side > 0 else "_PORT"),r3_curve(cps,feature_knots)))
+    sheer = data["rails"][-1][1]
+    return {"shape":data["shape"],"rail_data":data,"nets":nets,"panel_pairs":pairs,
+            "solid":solid,"panels":panels,"joined":joined,"curves":curves,
+            "rails":{"sheer":{"aft":sheer,"fore":[]}},
+            "closed":closed,"cluster_count":len(joined),
+            "naked_edges":sum(hydro_naked_edge_count(b) for b in joined) if join else None,
+            "tolerance_m":.0001,"source":"MODEL112_PLANING_PARAMETRIC",
+            "linesplan_brep_count":sum(p["family"] == "hull" for p,b in pairs)}
+
+
+def r3_station_records(data,params):
+    q=data["shape"];L=q["length_m"];u=float(params.units_per_meter);n=max(3,int(params.body_station_count))
+    ratios=[i/float(n-1) for i in range(n)]+[q[k] for k in ["run_ratio","forefoot_ratio","beta_station_ratio","chine_max_ratio","sheer_max_ratio"]]
+    # A raked transom has different rail origins; X=0 may contain no rail point.
+    ratios.extend(rail[0][0]/L for name,rail in data["rails"])
+    for name,bounds in data.get("feature_ranges",{}).items():ratios.extend(x/L for x in bounds)
+    records=[];tol=1e-9*max(1.,L)
+    for index,f in enumerate(sorted(set(round(v,12) for v in ratios))):
+        x=L*f;points=[]
+        for name,rail in data["rails"]:
+            bounds=data.get("feature_ranges",{}).get(name)
+            if bounds and not bounds[0]-tol<=x<=bounds[1]+tol:
+                points.append(None);continue
+            if x<rail[0][0]-tol:
+                points.append(None);continue
+            if x<=rail[-1][0]+tol:
+                p=r3_curve_point_at_x(rail,data["knots"],x)
+            elif name=="KeelEdge":
+                # Only the keel continues as the common stem above F.
+                p=r3_master_point_at_x(data,x)
+            else:
+                points.append(None);continue
+            points.append(rg.Point3d(p[0]*u,p[1]*u,p[2]*u+float(params.baseline_z)))
+        if all(points[i] is None for i in [0,data["main_chine_index"],len(points)-1]):continue
+        record=StationRecord(len(records),"body",points[0],points[data["main_chine_index"]],None,None,points[-1],params.length)
+        record.reference_x=x*u
+        record.reference_x_ratio=x/L
+        record.planing_feature_points=list(zip([name for name,c in data["rails"]],points))
+        records.append(record)
+    return records
+
+
+def r3_generate_hull(params,transform=None,group_name=None,sticky_key=None,
+                     clear_sticky=False,register_linesplan_sources=False):
+    global CURRENT_CREATED_IDS
+    ensure_document_units_match_parameters(params,u"dựng Planing")
+    if clear_sticky and sticky_key is not None:
+        clear_sticky_objects(sticky_key)
+    apply_parameter_bindings(params)
+    q = r3_shape_from_params(params)
+    data = r3_rail_data(q)
+    # Validate topology before adding any object. Deck remains an ordinary display option.
+    geometry = p112_build_geometry(q, bool(params.create_half_model),
+                  bool(params.create_deck_surface),bool(params.create_transom_surfaces),
+                  bool(params.join_hull_surfaces and params.create_hull_surfaces))
+    CURRENT_CREATED_IDS = []
+    u,baseline = float(params.units_per_meter),float(params.baseline_z)
+    line_records,all_line_ids = [],[]
+    keep_features = bool(params.show_longitudinal_curves or register_linesplan_sources)
+    def record(label,kind,pair,show):
+        ids = []
+        if keep_features:
+            for c in pair:
+                oid = add_curve_on_layer(c,hull_feature_layer_for_label(label))
+                if oid is not None:
+                    ids.append(oid)
+            set_objects_hidden(ids,not bool(show))
+        if ids:
+            line_records.append({"label":label,"kind":kind,"all_ids":list(ids),
+                                 "profile_ids":list(ids[:1]),"plan_ids":list(ids),"body_ids":list(ids)})
+            all_line_ids.extend(ids)
+    keel_curves = [r3_master_curve(data,u,baseline)]
+    record("Keel","Keel",keel_curves,params.show_keel_curve)
+    for name,controls,feature_knots in data["feature_rails"]:
+        pair = [r3_curve(controls,feature_knots,u,baseline)]
+        if not params.create_half_model:
+            pair.append(r3_curve([(x,-y,z) for x,y,z in controls],feature_knots,u,baseline))
+        record(name,"Sheer" if name == "Sheer" else "Chine",pair,
+               params.show_sheer_curve if name == "Sheer" else params.show_chine_curves)
+    # Use the same framework/layers and metadata contract as the original four modes.
+    station_records = r3_station_records(data,params)
+    transom_ids = r4_add_transom_curves(geometry,u,baseline,bool(register_linesplan_sources))
+    if transom_ids:
+        line_records.append({"label":"Transom","kind":"Transom","all_ids":list(transom_ids),
+          "profile_ids":list(transom_ids),"plan_ids":list(transom_ids),"body_ids":list(transom_ids)})
+        all_line_ids.extend(transom_ids)
+    move = rg.Transform.Translation(0.,0.,baseline)
+    scale = rg.Transform.Scale(rg.Point3d.Origin,u)
+    model_breps = []
+    for original in geometry["panels"]:
+        b = original.DuplicateBrep()
+        b.Transform(scale)
+        b.Transform(move)
+        model_breps.append(b)
+    if params.create_hull_surfaces:
+        display = model_breps
+        if params.join_hull_surfaces:
+            display = list(rg.Brep.JoinBreps(model_breps,.0001*u) or [])
+            if len(display) != 1:
+                raise ValueError(u"Join Planing không tạo một cụm; không thay bằng cụm lớn nhất.")
+        for b in display:
+            add_brep(b)
+    if params.show_body_stations:
+        for r in station_records:
+            plane = rg.Plane(rg.Point3d(r.reference_x,0.,0.),rg.Vector3d.XAxis)
+            for b in model_breps[:geometry["linesplan_brep_count"]]:
+                ok,curves,unused = rg.Intersect.Intersection.BrepPlane(b,plane,.0001*u)
+                if ok:
+                    for c in curves or []:
+                        add_curve(c)
+    if params.show_design_points:
+        for name,controls in data["rails"]:
+            for x,y,z in controls:
+                add_point(rg.Point3d(x*u,y*u,z*u+baseline))
+                if not params.create_half_model and y > 1e-12:
+                    add_point(rg.Point3d(x*u,-y*u,z*u+baseline))
+    if params.create_design_waterline:
+        z = baseline+params.draft
+        add_curve(rg.PolylineCurve([rg.Point3d(0.,0. if params.create_half_model else -.5*params.beam,z),
+                                  rg.Point3d(params.length,0. if params.create_half_model else -.5*params.beam,z),
+                                  rg.Point3d(params.length,.5*params.beam,z),rg.Point3d(0.,.5*params.beam,z)]))
+    token,paths = build_export_run_token(),[]
+    if params.export_parameter_table:
+        folder = get_data_output_directory()
+        path = make_duplicate_safe_path(os.path.join(folder,"Model112_Planing_parameters_"+token+".csv"))
+        p112_write_csv(path,[["hull_type","parameter","value","units"]]+
+                       [["planing",k,q[k],"SI / ratios / degrees"] for k in sorted(q)])
+        paths.append(path)
+    if params.export_station_table:
+        paths.append(r5_export_station_records(station_records,token))
+    ids = transform_object_ids(list(CURRENT_CREATED_IDS),transform)
+    CURRENT_CREATED_IDS = list(ids)
+    aux_ids,aux_lines=r5_add_bulwark(params,geometry["rail_data"],transform,register_linesplan_sources)
+    ids.extend(aux_ids)
+    CURRENT_CREATED_IDS=list(ids)
+    if aux_lines:
+        line_records.append({"label":"Bulwark","kind":"Bulwark","all_ids":list(aux_lines),
+                             "profile_ids":list(aux_lines),"plan_ids":list(aux_lines),"body_ids":list(aux_lines)})
+        all_line_ids.extend(aux_lines)
+    for oid in ids:
+        obj = sc.doc.Objects.FindId(oid)
+        if obj is not None:
+            at = obj.Attributes.Duplicate()
+            at.SetUserString("MODEL112_HULL_TYPE","planing")
+            at.SetUserString("MODEL112_VERSION",R3_VERSION)
+            at.SetUserString("MODEL112_SHAPE_SI",json.dumps(q,sort_keys=True))
+            sc.doc.Objects.ModifyAttributes(oid,at,True)
+    if group_name:
+        framework,features,surfaces,other = split_created_ids_for_final_grouping(ids)
+        if params.group_framework_only:
+            group_object_ids(framework,group_name+"_Khung")
+        else:
+            group_object_ids(ids,group_name)
+    if sticky_key is not None:
+        sc.sticky[sticky_key] = list(ids)
+    sc.doc.Views.Redraw()
+    report = ["Planing R5: fair primary rails; real two-edge strakes; independent auxiliary bulwark; G1 stern corners"]
+    if params.create_transom_surfaces:
+        report.append("Transom panel 0: planar")
+    return {"object_ids":ids,"station_records":station_records,"surface_report":report,
+            "hull_breps":model_breps,"joined_hull_breps":None,
+            "linesplan_brep_count":geometry["linesplan_brep_count"],
+            "hull_line_data":{"records":line_records,"all_ids":all_line_ids},
+            "transom_frame_ids":transom_ids,"export_paths":paths,"hull_type":"planing"}
+
+
+def generate_hull(params,transform=None,group_name=None,sticky_key=None,
+                  clear_sticky=False,register_linesplan_sources=False):
+    if r3_is_planing(params):
+        return r3_generate_hull(params,transform,group_name,sticky_key,clear_sticky,register_linesplan_sources)
+    return generate_vessel_hull(params,transform,group_name,sticky_key,clear_sticky,register_linesplan_sources)
+
+
+def v20_expected_deadrise_at(params,x_ratio):
+    if not r3_is_planing(params):return vessel_expected_deadrise_at(params,x_ratio)
+    q=r3_shape_from_params(params);d=r3_rail_data(q);rails=dict(d["rails"]);x=q["length_m"]*float(x_ratio)
+    a,b=[r3_curve_point_at_x(rails[key],d["knots"],x) for key in ["KeelEdge","Chine_01_Lower"]]
+    return math.degrees(math.atan2(b[2]-a[2],b[1]-a[1])) if b[1]-a[1]>1e-10 else None
+
+
+def v20_actual_alpha_from_keel(object_ids,params,transform):
+    if not r3_is_planing(params):
+        return vessel_actual_alpha_from_keel(object_ids,params,transform)
+    for oid in object_ids:
+        if object_full_layer_path(oid) != LAYER_HULL_KEEL:
+            continue
+        obj = sc.doc.Objects.FindId(oid)
+        if obj is not None and isinstance(obj.Geometry,rg.Curve):
+            t = obj.Geometry.TangentAtEnd
+            return math.degrees(math.atan2(abs(t.X),abs(t.Z)))
+    return None
+
+
+# -*- coding: utf-8 -*-
+def p112_shape_defaults():
+    return r3_shape_defaults()
+
+
+def p112_validate_shape(shape):
+    return r3_validate_shape(shape)
+
+
+def p112_resistance(shape,mission,speed_kn):
+    q=r3_validate_shape(shape);result=savitsky_equilibrium_core(q,mission,speed_kn)
+    reasons=r3_physics_scope(q)
+    limit=min(q["length_m"]*q["run_ratio"],q["length_m"]*q["chine_max_ratio"])
+    if result.get("Lk_m",0.)>limit+1e-8:reasons.append(u"chiều dài ướt vượt vùng keel và bề rộng cùng lăng trụ")
+    if reasons:
+        result["status"]="OUT_OF_SCOPE";result["reason"]=u"; ".join(([result["reason"]] if result.get("reason") else [])+reasons)
+    return result
+
+
+def p112_rotation(trim_deg):
+    return rg.Transform.Rotation(-math.radians(trim_deg), rg.Vector3d.YAxis, rg.Point3d.Origin)
+
+def p112_hydro_sample(geometry, shape, mission, water_z, trim_deg):
+    # Metres throughout: this layer never treats document millimetres as SI metres.
+    rotation = p112_rotation(trim_deg)
+    raw = []
+    for original in geometry["panels"]:
+        b = original.DuplicateBrep()
+        b.Transform(rotation)
+        raw.append(b)
+    tol = geometry.get("tolerance_m", 0.0001)
+    patches, caps, immersed = [], [], None
+    try:
+        patches = hydro_api_cut_parts(raw, water_z, tol)
+        if not patches:
+            raise ValueError(u"Không có phần chìm ở trạng thái thử.")
+        immersed, caps = hydro_api_close_patches(patches, water_z, tol)
+        mass = hydro_api_mass_data(immersed)
+        wp = hydro_api_waterplane_data(caps)
+        V = mass["volume"]
+        cg = rg.Point3d(mission["lcg_m"], 0.0, mission["kg_m"])
+        cg.Transform(rotation)
+        cb = mass["centroid"]
+        BM = wp["ix"]/V
+        # Small-angle transverse GM in the current longitudinal equilibrium.
+        gm = cb.Z+BM-cg.Z
+        if geometry.get("rails"):
+            sheer = geometry["rails"]["sheer"]
+            deck_points = [rg.Point3d(*xyz) for seg in ("aft", "fore") for xyz in sheer[seg]]
+        else:
+            # External source: the declared deck height is used only as a screening bound.
+            deck_points = [rg.Point3d(0, 0, shape["depth_m"]),
+                           rg.Point3d(shape["length_m"], 0, shape["depth_m"])]
+        for point in deck_points:
+            point.Transform(rotation)
+        freeboard = min(point.Z for point in deck_points)-water_z
+        return {"status": "OK", "volume_m3": V,
+                "mass_kg": V*mission["rho_kg_m3"], "water_z_m": water_z,
+                "static_trim_deg": trim_deg, "draft_at_stern_m": water_z-shape.get("stern_height_ratio",0.)*shape["depth_m"],
+                "LCB_rotated_m": cb.X, "LCG_rotated_m": cg.X,
+                "KB_rotated_m": cb.Z, "BM_m": BM, "GM_m": gm,
+                "Awp_m2": wp["area"], "LWL_m": wp["lwl"], "BWL_m": wp["bwl"],
+                "wetted_m2": sum(hydro_api_area_data(b)["area"] for b in patches),
+                "freeboard_m": freeboard, "lcb_error_m": cb.X-cg.X,
+                "mass_error_rel": (V*mission["rho_kg_m3"]-mission["mass_kg"])/mission["mass_kg"],
+                "volume_api_error_m3": mass["volume_error"],
+                "method": "RhinoVolumeAPI_fixed_mass_and_LCG", "KG_input_m": mission["kg_m"]}
+    finally:
+        for b in raw+patches+caps+([immersed] if immersed is not None else []):
+            try:
+                b.Dispose()
+            except Exception:
+                pass
+
+def p112_fixed_load_solve(sample, shape, mission):
+    """Nested initial heave bracket followed by safeguarded 2-variable Newton.
+
+    sample(water_z_m, trim_deg) is injectable for analytic box tests.
+    Never accepts a mass-only state as a longitudinal equilibrium.
+    """
+    # The normalized hull is dry at Z=0. Avoid a near-zero cut at the keel apex.
+    lo = 0.0
+    hi = shape["depth_m"]-max(0.001, mission.get("freeboard_min_m", 0.0))
+    if hi <= 0.001:
+        raise ValueError(u"Mạn khô yêu cầu không để lại chiều cao chìm khả thi.")
+    upper = sample(hi, 0.0)
+    if upper["mass_error_rel"] < 0.0:
+        raise ValueError(u"Tải nằm ngoài khả năng nổi trước khi ngập mép boong.")
+    h = None
+    for unused in range(25):
+        z = 0.5*(lo+hi)
+        h = sample(z, 0.0)
+        if abs(h["mass_error_rel"]) <= 1e-6:
+            break
+        if h["mass_error_rel"] < 0:
+            lo = z
+        else:
+            hi = z
+    z, trim = h["water_z_m"], 0.0
+    L = shape["length_m"]
+    for iteration in range(16):
+        h = sample(z, trim)
+        f, e = h["mass_error_rel"], h["lcb_error_m"]/L
+        if abs(f) <= 1e-5 and abs(h["lcb_error_m"]) <= 1e-4:
+            h["iterations"] = iteration+1
+            return h
+        dz, dt = 0.001, 0.03
+        hz, ht = sample(z+dz, trim), sample(z, trim+dt)
+        a, b = (hz["mass_error_rel"]-f)/dz, (ht["mass_error_rel"]-f)/dt
+        c = (hz["lcb_error_m"]/L-e)/dz
+        d = (ht["lcb_error_m"]/L-e)/dt
+        determinant = a*d-b*c
+        if abs(determinant) < 1e-12:
+            raise ValueError(u"Ma trận cân bằng nổi suy biến; không dùng nghiệm gần đúng này.")
+        stepz, stept = (-f*d+b*e)/determinant, (c*f-a*e)/determinant
+        scale = min(1.0, 0.12/max(abs(stepz), 1e-12), 1.5/max(abs(stept), 1e-12))
+        accepted = False
+        for unused in range(10):
+            nz, nt = z+scale*stepz, trim+scale*stept
+            if -0.2 < nz < shape["depth_m"]*1.5 and -8.0 < nt < 8.0:
+                try:
+                    nh = sample(nz, nt)
+                    merit = nh["mass_error_rel"]**2+(nh["lcb_error_m"]/L)**2
+                    if merit < f*f+e*e:
+                        z, trim, accepted = nz, nt, True
+                        break
+                except Exception:
+                    pass
+            scale *= 0.5
+        if not accepted:
+            raise ValueError(u"Cân bằng tĩnh không tiến triển hoặc vượt miền chúi +/-8 độ.")
+    raise ValueError(u"Cân bằng tĩnh chưa hội tụ; không đưa mẫu vào xếp hạng.")
+
+def p112_evaluate_case(case_id, shape, mission, geometry=None):
+    row = {"case_id": case_id, "shape": dict(shape), "mission": dict(mission), "version": P112_VERSION,
+           "signature": p112_payload_signature(shape, mission), "curve": [], "status": "FAILED",
+           "reason": "", "geometry_status": "UNTESTED"}
+    try:
+        p = p112_validate_shape(shape)
+        m = p112_validate_mission(mission, p["length_m"])
+        row["shape"], row["mission"] = p, m
+        geo = geometry if geometry is not None else p112_build_geometry(p)
+        row["source"] = geo["source"]
+        row["geometry_status"] = "CLOSED" if geo["closed"] else "OPEN_OR_INVALID"
+        row["naked_edges"] = geo["naked_edges"]
+        if not geo["closed"]:
+            raise ValueError(u"Vỏ chưa kín/hợp lệ: %d cụm, %d cạnh hở." %
+                             (geo["cluster_count"], geo["naked_edges"]))
+        sample = lambda z, t: p112_hydro_sample(geo, p, m, z, t)
+        h = p112_fixed_load_solve(sample, p, m)
+        row["hydro"] = h
+        reasons = []
+        if h["GM_m"] < m["gm_min_m"]:
+            reasons.append(u"GM dưới ngưỡng khai báo")
+        if h["freeboard_m"] < m["freeboard_min_m"]:
+            reasons.append(u"mạn khô dưới ngưỡng khai báo")
+        row["curve"] = [p112_resistance(p, m, v) for v in m["speeds_kn"]]
+        for r in row["curve"]:
+            if r["status"] != "OK":
+                reasons.append(u"%.4g kn: %s" % (r["speed_kn"], r["reason"]))
+        if geo["source"] == "EXTERNAL_BREP":
+            reasons.append(u"Vỏ ngoài: beta/Bchine/đoạn lăng trụ là đầu vào khai báo; chưa khớp mô hình tham số, không xếp hạng tự động")
+        row["status"] = "EXCLUDED" if reasons else "OK"
+        row["reason"] = u"; ".join(reasons)
+    except Exception as error:
+        row["reason"] = TEXT_TYPE(error)
+    return row
+
+
+def p112_write_csv(path, rows):
+    # Keep 17 significant digits; empty is undefined, never replace it with zero.
+    out = []
+    for row in rows:
+        cells = []
+        for value in row:
+            if value is None:
+                value = u""
+            elif isinstance(value, float):
+                value = "%.17g" % value
+            s = TEXT_TYPE(value).replace('"', '""')
+            cells.append(u'"'+s+u'"')
+        out.append(u",".join(cells))
+    with io.open(path, "w", encoding="utf-8-sig", newline="") as f:
+        f.write(u"\r\n".join(out)+u"\r\n")
+
+def p112_write_3dm(path, geo, shape, case_id, mission=None):
+    model = Rhino.FileIO.File3dm()
+    model.Settings.ModelUnitSystem = Rhino.UnitSystem.Meters
+    model.Settings.ModelAbsoluteTolerance = 0.0001
+    objects = [("closed_hull", geo["solid"])] if geo["closed"] else [("open_panel", b) for b in geo["panels"]]
+    for name, g in objects+geo["curves"]:
+        attr = Rhino.DocObjects.ObjectAttributes()
+        attr.Name = case_id+"_"+name
+        attr.SetUserString("MODEL112_VERSION", P112_VERSION)
+        attr.SetUserString("SHAPE_SI", json.dumps(shape, sort_keys=True))
+        if mission:
+            attr.SetUserString("MISSION_SI", json.dumps(mission, sort_keys=True))
+        oid = model.Objects.AddBrep(g, attr) if isinstance(g, rg.Brep) else model.Objects.AddCurve(g, attr)
+        if oid == System.Guid.Empty:
+            raise ValueError(u"Không thêm được hình học vào 3DM.")
+    if not model.Write(path, 7):
+        raise ValueError(u"Không ghi được file 3DM Rhino 7.")
+
+def p112_curve_csv_rows(cases):
+    headers = ["case_id", "case_status", "rank", "tie_group", "source", "mass_kg", "LCG_m", "KG_m",
+               "Bchine_m", "beta_deg", "alpha_rake_deg", "speed_kn", "speed_m_s", "R_N", "PE_kW",
+               "dynamic_trim_deg", "Lk_m", "lambda", "speed_status", "speed_reason", "case_reason",
+               "static_trim_deg", "T_stern_m", "volume_m3", "GM_m", "freeboard_m",
+               "mass_error_rel", "lcb_error_m", "improvement_pct", "signature", "solver", "seed"]
+    rows = [headers]
+    for c in cases:
+        p, m, h = c["shape"], c["mission"], c.get("hydro", {})
+        for r in c.get("curve", []) or [{}]:
+            rows.append([c["case_id"], c["status"], c.get("rank"), c.get("tie_group"), c.get("source"),
+                         m["mass_kg"], m["lcg_m"], m["kg_m"], p["chine_beam_m"], p["beta_deg"], p["rake_deg"],
+                         r.get("speed_kn"), r.get("speed_m_s"), r.get("R_N"), r.get("PE_kW"),
+                         r.get("trim_deg"), r.get("Lk_m"), r.get("lambda"), r.get("status"), r.get("reason"), c.get("reason"),
+                         h.get("static_trim_deg"), h.get("draft_at_stern_m"), h.get("volume_m3"), h.get("GM_m"),
+                         h.get("freeboard_m"), h.get("mass_error_rel"), h.get("lcb_error_m"),
+                         c.get("improvement_pct"), c.get("signature"), m["solver"], c.get("seed")])
+    return rows
+
+def p112_write_svg(path, cases):
+    # Only valid numerical points are drawn; do not interpolate across unavailable speeds.
+    selected = p112_rank_cases(cases)[:5]
+    if not selected:
+        return False
+    pts = [r for c in selected for r in c["curve"] if r.get("status") == "OK"]
+    xmin, xmax = min(r["speed_kn"] for r in pts), max(r["speed_kn"] for r in pts)
+    if xmax <= xmin:
+        xmin, xmax = xmin-0.5, xmax+0.5
+    ymax = max(r["R_N"] for r in pts)*1.1
+    def xp(v):
+        return 85.0+700.0*(v-xmin)/(xmax-xmin)
+    def yp(v):
+        return 455.0-365.0*v/ymax
+    svg = ['<svg xmlns="http://www.w3.org/2000/svg" width="1000" height="550" viewBox="0 0 1000 550">',
+           '<rect width="1000" height="550" fill="white"/>',
+           '<g font-family="Arial" font-size="14" fill="#162a40">',
+           '<text x="85" y="30" font-size="21">MODEL 112 R5: resistance estimate, feasible candidates</text>',
+           '<text x="85" y="55">Calm water; smooth bare hull; Savitsky 1964; same mission</text>',
+           '<path d="M85 80 V455 H790" fill="none" stroke="#162a40"/>',
+           '<text x="15" y="75">R (N)</text><text x="370" y="520">Speed (knot)</text>']
+    for i in range(6):
+        x, y = xmin+(xmax-xmin)*i/5.0, ymax*i/5.0
+        svg += ['<text x="%.3f" y="480" text-anchor="middle">%.4g</text>' % (xp(x), x),
+                '<text x="78" y="%.3f" text-anchor="end">%.5g</text>' % (yp(y)+5, y),
+                '<path d="M85 %.3f H785" stroke="#e1e8ef"/>' % yp(y)]
+    colors = ["#136c8b", "#df6824", "#268341", "#7a4ba0", "#9f335a"]
+    for i, c in enumerate(selected):
+        valid = [r for r in c["curve"] if r.get("status") == "OK"]
+        coordinates = " ".join("%.4f,%.4f" % (xp(r["speed_kn"]), yp(r["R_N"])) for r in valid)
+        svg.append('<polyline points="%s" fill="none" stroke="%s" stroke-width="2"/>' % (coordinates, colors[i]))
+        for r in valid:
+            svg.append('<circle cx="%.4f" cy="%.4f" r="4" fill="%s"/>' % (xp(r["speed_kn"]), yp(r["R_N"]), colors[i]))
+        svg.append('<text x="810" y="%d" fill="%s">%s (rank %s)</text>' %
+                   (110+i*30, colors[i], c["case_id"], c["rank"]))
+    svg.append('</g></svg>')
+    with io.open(path, "w", encoding="utf-8") as f:
+        f.write(u"\n".join(svg))
+    return True
+
+
+# -*- coding: utf-8 -*-
+R3_GUIDANCE = {
+ "Dimensions":u"B là toàn rộng. H_F là SHEER CHÍNH tại mũi, không gồm mạn giả. Mẫu G0 khởi tạo dùng H_F=1,325 m và mạn giả=0,050 m. T chỉ là điều kiện thủy tĩnh. Chọn preset trước, rồi chỉnh từng nhóm đường.",
+ "Research":u"Thứ tự: x_R và keel đuôi → F(x_F,z_F) → góc F → alpha tại đỉnh stem chính. Bộ sinh chặn mũi lõm và quay ngược. Độ mềm là tỷ lệ trong miền handle khả thi; xem chiều dài thực trong QA. Không dùng sườn fairing Vessel.",
+ "Chine and Sheer":u"Chine chính xác định B_C và beta. Gân giữ Y và rộng cố định ở đoạn sau, rồi thu mềm từ trạm đã chọn. Mỗi gân có hai mép; hai gân = 5 đường gãy/mạn cùng chine chính. Đường đặc trưng dừng tại trạm kết thúc gân. Biên phân mảnh mặt sau trạm đó không phải gân. Beta_T của mẫu G0 khởi tạo là góc dây cung ky–chine tương đương, không phải góc dải đáy chính của tàu gốc có dải sát ky.",
+ "Advanced":u"Sheer chính và mạn giả tách riêng. Các góc XY điều khiển đường bằng; góc XZ và độ võng điều khiển cao độ. Mạn giả có cao và góc nghiêng riêng. Ẩn/hiện mạn giả không đổi vỏ kín dùng tính thủy tĩnh hoặc sức cản.",
+ "Stern":u"Rake đo từ phương đứng, có dấu. R là kích thước bo danh nghĩa của góc MẠN–TRANSOM; mép đáy–transom được giữ sắc. Bo là dải Bézier G1 gần cung tròn, có chung biên với mạn, transom và boong. R=0, rake=0 cho preset Savitsky.",
+ "Method":u"Góc tiết diện là điều khiển tương đối với dây cung, cần đo lại giao tuyến YZ khi đối chiếu PDF. QA đường đo kích thước, beta, alpha và dấu độ cong. QA kín vỏ gọi Join/IsSolid/Volume API thật trong Rhino 7; không coi NURBS riêng lẻ hợp lệ là vỏ kín."}
+
+
+def r3_label(text):
+    lab = forms.Label(Text=text)
+    lab.Wrap = forms.WrapMode.Word
+    return lab
+
+
+def r3_build_survey_mode(self):
+    geometry = self.r3_original_build_survey_mode()
+    resistance = self.r3_build_resistance()
+    tabs = forms.TabControl()
+    p = forms.TabPage(Text=u"Hình học và thủy tĩnh")
+    p.Content = geometry
+    tabs.Pages.Add(p)
+    p = forms.TabPage(Text=u"Khảo sát có hướng dẫn")
+    p.Content = resistance
+    tabs.Pages.Add(p)
+    self.r3_survey_tabs = tabs
+    container = forms.DynamicLayout()
+    container.Add(tabs,yscale=True)
+    return container
+
+
+def r3_build_resistance(self):
+    self.r3_res_rows,self.r3_res_choices = [],[]
+    self.r3_res_running,self.r3_res_cancel = False,False
+    self.r3_res_doc = int(sc.doc.RuntimeSerialNumber)
+    self.r3_res_timer = forms.UITimer()
+    self.r3_res_timer.Interval = .05
+    self.r3_res_timer.Elapsed += self.r3_res_tick
+    self.r3_mission_fields = {}
+    root = forms.DynamicLayout()
+    root.Spacing = drawing.Size(6,6)
+    self.r3_res_type_label = r3_label(u"Sức cản Planing: dùng bộ tham số và loại tàu của mode 1.")
+    root.AddRow(self.r3_res_type_label)
+    load=forms.Button(Text=u"Nạp số liệu thử Savitsky")
+    load.Click+=self.r5_load_trial_mission
+    hull=forms.Button(Text=u"Nạp thân chuẩn + số liệu thử")
+    hull.Click+=self.r5_load_trial_hull
+    check=forms.Button(Text=u"Chạy đối chiếu Savitsky")
+    check.Click+=self.r5_trial_solver
+    root.AddRow(load,hull,check)
+    root.AddRow(r3_label(u"Mẫu thử 12,3 m / 4.000 kg / 30–35 kn. Các ô được điền sẵn để thử và vẫn sửa được; đây không phải tải đo của G0."))
+    form = forms.DynamicLayout()
+    form.Spacing = drawing.Size(6,4)
+    fields = [("mass_kg",u"Khối lượng đầy tải (kg)",""),
+              ("lcg_m",u"LCG từ đuôi (m)",""),
+              ("kg_m",u"KG trên baseline (m)",""),
+              ("design_speed_kn",u"Tốc độ thiết kế (kn)",""),
+              ("speeds_kn",u"Dải tốc độ (kn; cách bằng ;)",""),
+              ("thrust_height_m",u"Cao đường lực đẩy (m; trống=KG)",""),
+              ("rho_kg_m3",u"Khối lượng riêng nước (kg/m3)","1025"),
+              ("nu_m2_s",u"Độ nhớt động học (m2/s)","0.00000119"),
+              ("gm_min_m",u"GM tối thiểu (m)","0"),
+              ("freeboard_min_m",u"Mạn khô tối thiểu (m)","0.1")]
+    trial=r5_preset("savitsky")[1]
+    for i in range(0,len(fields),2):
+        widgets = []
+        for key,label,value in fields[i:i+2]:
+            v=trial.get(key,value)
+            value=u";".join(TEXT_TYPE(x) for x in v) if isinstance(v,list) else TEXT_TYPE(v)
+            field = forms.TextBox(Text=value)
+            field.Width = 140
+            self.r3_mission_fields[key] = field
+            widgets.extend([r3_label(label),field])
+        form.AddRow(*widgets)
+    single = forms.Button(Text=u"Tính sức cản thân hiện tại")
+    single.Click += self.r3_res_single
+    batch = forms.Button(Text=u"Tự sinh và xếp hạng")
+    batch.Click += self.r3_res_batch
+    cancel = forms.Button(Text=u"Dừng sau mẫu hiện tại")
+    cancel.Click += self.r3_res_stop
+    self.r3_res_sample_method = forms.DropDown()
+    self.r3_res_sample_method.DataStore = [u"LHS: beta, alpha, Bchine",u"Ma trận beta x alpha của mode 4"]
+    self.r3_res_sample_method.SelectedIndex = 0
+    self.r3_res_sample_method.Width = 270
+    self.r3_res_count = forms.NumericStepper()
+    self.r3_res_count.MinValue,self.r3_res_count.MaxValue = 1,100
+    self.r3_res_count.DecimalPlaces,self.r3_res_count.Value = 0,12
+    self.r3_res_count.Width = 70
+    self.r3_res_seed = forms.TextBox(Text="112")
+    self.r3_res_seed.Width = 70
+    form.AddRow(self.r3_res_sample_method,r3_label(u"Số mẫu (gồm M0)"),self.r3_res_count,
+                r3_label("Seed"),self.r3_res_seed)
+    form.AddRow(single,batch,cancel,None)
+    root.AddRow(form)
+    root.AddRow(r3_label(u"Cùng khối lượng/LCG/KG; giải lại mớn và chúi tĩnh. Xếp hạng theo R tại tốc độ thiết kế khi mọi tốc độ yêu cầu đều hợp lệ. R và PE là dự báo thân trần trong nước tĩnh; chưa phải CFD hoặc công suất máy."))
+    self.r3_res_report = forms.TextArea()
+    self.r3_res_report.ReadOnly = True
+    self.r3_res_report.Text = u"Đã điền dữ liệu thử Savitsky. Nạp thân chuẩn + số liệu thử, rồi Chạy đối chiếu Savitsky. Dùng Tính sức cản thân hiện tại để chạy cả thủy tĩnh và sức cản."
+    model112_set_table_font(self.r3_res_report)
+    root.Add(self.r3_res_report,yscale=True)
+    self.r3_res_case = forms.DropDown()
+    self.r3_res_case.Width = 280
+    draw = forms.Button(Text=u"Dựng mẫu chọn bằng mode 1")
+    draw.Click += self.r3_res_draw
+    recheck = forms.Button(Text=u"Tính lại mẫu chọn")
+    recheck.Click += self.r3_res_recheck
+    export = forms.Button(Text=u"Xuất kết quả")
+    export.Click += self.r3_res_export
+    root.AddRow(self.r3_res_case,draw,recheck,export)
+    self.r3_res_status = r3_label(u"Chưa tính sức cản.")
+    root.AddRow(self.r3_res_status)
+    return root
+
+
+def r3_check_resistance_type(self):
+    if not r3_is_planing(self.params):
+        raise ValueError(u"Sức cản Savitsky hiện hỗ trợ Planing Hull. Chọn loại tàu Planing ở đầu giao diện. Các khảo sát hình học/thủy tĩnh vẫn dùng được cho Vessel.")
+    if self.r3_res_running:
+        raise ValueError(u"Đợt sức cản đang chạy; dừng đợt trước khi đổi tác vụ.")
+    ensure_document_units_match_parameters(self.params,u"khảo sát sức cản")
+
+
+def r3_read_mission(self,shape):
+    fields = self.r3_mission_fields
+    p = dict((k,v.Text.strip().replace(",",".")) for k,v in fields.items() if k != "speeds_kn")
+    if not p["thrust_height_m"]:
+        p.pop("thrust_height_m")
+    values = fields["speeds_kn"].Text.strip()
+    p["speeds_kn"] = [v.strip().replace(",",".") for v in values.split(";") if v.strip()] if values else [p["design_speed_kn"]]
+    return p112_validate_mission(p,shape["length_m"])
+
+
+def r3_res_error(self,error):
+    self.r3_res_status.Text = u"Không hoàn thành: %s"%TEXT_TYPE(error)
+    self.status_label.Text = self.r3_res_status.Text
+    Rhino.RhinoApp.WriteLine(self.r3_res_status.Text)
+
+
+def r3_res_single(self,sender=None,event=None):
+    try:
+        self.r3_check_resistance_type()
+        q = r3_shape_from_params(self.params)
+        mission = self.r3_read_mission(q)
+        row = p112_evaluate_case("M0",q,mission)
+        row["seed"] = None
+        self.r3_res_rows = [row]
+        self.r3_res_refresh()
+    except Exception as error:
+        self.r3_res_error(error)
+
+
+def r3_res_batch(self,sender=None,event=None):
+    try:
+        self.r3_check_resistance_type()
+        q = r3_shape_from_params(self.params)
+        self.r3_res_mission = self.r3_read_mission(q)
+        self.r3_res_seed_value = int(self.r3_res_seed.Text)
+        if int(self.r3_res_sample_method.SelectedIndex) == 0:
+            queue = p112_sample_shapes(q,int(self.r3_res_count.Value),self.r3_res_seed_value)
+        else:
+            queue,seen = [("M0",dict(q))],{(round(q["beta_deg"],9),round(q["rake_deg"],9))}
+            for alpha in self.get_survey_alpha_values():
+                for beta in self.get_survey_beta_values():
+                    key = (round(beta,9),round(alpha,9))
+                    if key in seen:
+                        continue
+                    seen.add(key)
+                    p = dict(q,beta_deg=beta,rake_deg=alpha)
+                    if getattr(self.params,"planing_r4_link_beta",False):
+                        p["beta_mid_deg"] = beta
+                    queue.append(("P%03d"%len(queue),p))
+            if len(queue) > 100:
+                raise ValueError(u"M0 cộng ma trận vượt 100 mẫu; giảm số giá trị beta/alpha.")
+        self.r3_res_queue,self.r3_res_total = queue,len(queue)
+        self.r3_res_rows,self.r3_res_choices = [],[]
+        self.r3_res_case.DataStore = []
+        self.r3_res_running,self.r3_res_cancel = True,False
+        self.r3_res_doc = int(sc.doc.RuntimeSerialNumber)
+        self.r3_res_status.Text = u"Bắt đầu %d mẫu từ thân Planing của mode 1."%len(queue)
+        self.r3_res_timer.Start()
+    except Exception as error:
+        self.r3_res_error(error)
+
+
+def r3_res_tick(self,sender=None,event=None):
+    self.r3_res_timer.Stop()
+    if not self.r3_res_running:
+        return
+    if int(sc.doc.RuntimeSerialNumber) != self.r3_res_doc:
+        self.r3_reset_document()
+        return
+    if self.r3_res_cancel or not self.r3_res_queue:
+        self.r3_res_running = False
+        self.r3_res_refresh()
+        self.r3_res_status.Text += u" | Đã dừng." if self.r3_res_cancel else u" | Hoàn thành."
+        return
+    case_id,q = self.r3_res_queue.pop(0)
+    try:
+        row = p112_evaluate_case(case_id,q,self.r3_res_mission)
+        row["seed"] = self.r3_res_seed_value
+        self.r3_res_rows.append(row)
+        self.r3_res_refresh()
+        self.r3_res_status.Text = u"Đã tính %d/%d mẫu; giữ cả lý do loại."%(len(self.r3_res_rows),self.r3_res_total)
+    except Exception as error:
+        self.r3_res_running = False
+        self.r3_res_error(error)
+        return
+    self.r3_res_timer.Start()
+
+
+def r3_res_stop(self,sender=None,event=None):
+    self.r3_res_cancel = True
+
+
+def r3_res_refresh(self):
+    ranked = p112_rank_cases(self.r3_res_rows)
+    lines = [u"KHẢO SÁT THÂN TÀU | Planing | %d/%d mẫu đạt"%(len(ranked),len(self.r3_res_rows)),
+             u"Đồng hạng <=0,5% hoặc 1N là ngưỡng trình bày, chưa là độ bất định đã hiệu chuẩn."]
+    if ranked:
+        lines.append(u"Tốt nhất trong tập mẫu đã đánh giá: %s"%ranked[0]["case_id"])
+        for c in ranked[:5]:
+            change = "--" if c["improvement_pct"] is None else "%.4g%%"%c["improvement_pct"]
+            lines.append(u"Hạng %s | %s | R=%.9g N | giảm so M0=%s"%(c["rank"],c["case_id"],c["objective_R_N"],change))
+    else:
+        lines.append(u"Chưa có mẫu đủ điều kiện để công bố phương án tốt nhất.")
+    for c in self.r3_res_rows:
+        p = c["shape"]
+        lines.extend(["",u"%s | %s | beta=%.6g | alpha=%.6g | Bchine=%.6g m"%
+                      (c["case_id"],c["status"],p["beta_deg"],p["rake_deg"],p["chine_beam_m"])])
+        h = c.get("hydro")
+        if h:
+            lines.append(u"V=%.9g m3 | Tđuôi=%.6g m | chúi tĩnh=%.6g độ | GM=%.6g m | mạn khô=%.6g m"%
+                         (h["volume_m3"],h["draft_at_stern_m"],h["static_trim_deg"],h["GM_m"],h["freeboard_m"]))
+        for r in c.get("curve",[]):
+            if "R_N" in r:
+                lines.append(u"  %.6g kn | R=%.9g N | PE=%.9g kW | chúi=%.6g độ | Lk=%.6g m | %s"%
+                       (r["speed_kn"],r["R_N"],r["PE_kW"],r["trim_deg"],r["Lk_m"],r["status"]))
+            else:
+                lines.append(u"  %.6g kn | %s"%(r["speed_kn"],r["status"]))
+        if c.get("reason"):
+            lines.append(u"Lý do/cảnh báo: "+c["reason"])
+    self.r3_res_report.Text = u"\n".join(lines)
+    self.r3_res_choices = ranked+[c for c in self.r3_res_rows if c not in ranked]
+    self.r3_res_case.DataStore = [u"%s | %s | hạng %s"%(c["case_id"],c["status"],c.get("rank") or "--")
+                                  for c in self.r3_res_choices]
+    if self.r3_res_choices:
+        self.r3_res_case.SelectedIndex = 0
+    self.r3_res_status.Text = u"Đã xử lý %d mẫu; %d mẫu đạt toàn bộ điều kiện."%(len(self.r3_res_rows),len(ranked))
+
+
+def r3_res_selected(self):
+    i = int(self.r3_res_case.SelectedIndex)
+    if i < 0 or i >= len(self.r3_res_choices):
+        raise ValueError(u"Chưa có dòng kết quả được chọn.")
+    return self.r3_res_choices[i]
+
+
+def r3_res_draw(self,sender=None,event=None):
+    try:
+        self.r3_check_resistance_type()
+        row = self.r3_res_selected()
+        self.params = r3_params_from_shape(row["shape"],self.params)
+        self.r3_rebuild_parameters()
+        before = tuple(sc.sticky.get(FINAL_HULL_OBJECTS_STICKY_KEY,[]) or [])
+        self.on_generate_final(None,None)
+        after = tuple(sc.sticky.get(FINAL_HULL_OBJECTS_STICKY_KEY,[]) or [])
+        if not after or after == before:
+            raise ValueError(u"Dựng mẫu chưa thành công; kiểm tra thông báo tạo vỏ trong mode 1.")
+        self.main_pages.SelectedIndex = 0
+        self.status_label.Text = u"Đã nạp và dựng %s qua mode 1; mode 2/3 dùng thân này."%row["case_id"]
+    except Exception as error:
+        self.r3_res_error(error)
+
+
+def r3_res_recheck(self,sender=None,event=None):
+    try:
+        self.r3_check_resistance_type()
+        old = self.r3_res_selected()
+        row = p112_evaluate_case(old["case_id"],old["shape"],old["mission"])
+        row["seed"] = old.get("seed")
+        row["recheck"] = {"previous_signature":old["signature"],"independent_physics_validation":False}
+        self.r3_res_rows[self.r3_res_rows.index(old)] = row
+        self.r3_res_refresh()
+    except Exception as error:
+        self.r3_res_error(error)
+
+
+def r3_res_export(self,sender=None,event=None):
+    try:
+        if self.r3_res_running:
+            raise ValueError(u"Dừng đợt trước khi xuất kết quả.")
+        if not self.r3_res_rows:
+            raise ValueError(u"Chưa có kết quả sức cản.")
+        row = self.r3_res_selected()
+        self.Hide()
+        try:
+            folder = rs.BrowseForFolder(message=u"Chọn nơi lưu khảo sát thân tàu")
+        finally:
+            self.Show()
+        if not folder:
+            return
+        self.r3_res_refresh()
+        target = os.path.join(folder,"MODEL112_R6_"+build_export_run_token())
+        os.makedirs(target)
+        payload = {"version":R3_VERSION,"hull_type":"planing","units":"SI; knot speeds also retained",
+                   "cases":self.r3_res_rows,"independent_physics_validation":False}
+        with io.open(os.path.join(target,"cases.json"),"w",encoding="utf-8") as f:
+            f.write(TEXT_TYPE(json.dumps(payload,ensure_ascii=False,indent=2,allow_nan=False)))
+        p112_write_csv(os.path.join(target,"resistance_and_ranking.csv"),p112_curve_csv_rows(self.r3_res_rows))
+        p112_write_svg(os.path.join(target,"resistance_top5.svg"),self.r3_res_rows)
+        with io.open(os.path.join(target,"report.txt"),"w",encoding="utf-8-sig") as f:
+            f.write(TEXT_TYPE(self.r3_res_report.Text))
+        try:
+            geo = p112_build_geometry(row["shape"])
+            p112_write_3dm(os.path.join(target,row["case_id"]+".3dm"),geo,row["shape"],row["case_id"],row["mission"])
+        except Exception as error:
+            with io.open(os.path.join(target,"selected_model_export_error.txt"),"w",encoding="utf-8") as f:
+                f.write(TEXT_TYPE(error))
+        self.r3_res_status.Text = u"Đã xuất kết quả vào "+target
+    except Exception as error:
+        self.r3_res_error(error)
+
+
+def r3_rebuild_parameters(self):
+    selected=int(self.tab_control.SelectedIndex);self.updating_controls=True
+    self.parameter_specs=build_ui_parameter_specs(self.params);self.parameter_controls={}
+    self.half_model_check=forms.CheckBox(Text=u"Tạo nửa mạn phải / Starboard")
+    self.half_model_check.Checked=bool(self.params.create_half_model);self.half_model_check.CheckedChanged+=self.on_half_model_changed
+    self.link_profile_check=forms.CheckBox(Text=u"Liên kết beta Vessel")
+    self.link_profile_check.Checked=bool(self.params.link_deadrise_profile);self.link_profile_check.CheckedChanged+=self.on_link_profile_changed
+    self.tab_control.Pages.Clear()
+    groups=R4_GROUPS if r3_is_planing(self.params) else [("Dimensions",u"Kích thước"),("Research",u"Tham số khảo sát"),
+        ("Chine and Sheer",u"Đường gãy & mép boong"),("Advanced",u"Hình dáng nâng cao"),("Method",u"Chỉnh trơn bề mặt")]
+    for key,label in groups:
+        page=forms.TabPage(Text=label);page.Content=self.build_parameter_page(key);self.tab_control.Pages.Add(page)
+    page=forms.TabPage(Text=u"Hiển thị & xuất");page.Content=self.build_display_page();self.tab_control.Pages.Add(page)
+    self.tab_control.SelectedIndex=max(0,min(len(groups),selected));self.updating_controls=False
+    self.r3_apply_control_state();self.apply_link_profile_state()
+
+
+def r3_apply_control_state(self):
+    planing=r3_is_planing(self.params)
+    if hasattr(self,"r4_tools"):self.r4_tools.Visible=planing
+    if hasattr(self,"r5_lines_button"):
+        self.r5_lines_button.Visible=planing
+        self.r5_generate_button.Text=u"2. Dựng vỏ" if planing else u"Tạo vỏ tàu"
+        self.r5_reset_button.Text=u"Đặt lại mẫu" if planing else u"Đặt lại tham số"
+    if not planing:return
+    controls=self.parameter_controls.get("planing_r4_beta_mid_deg")
+    if controls:
+        enabled=not bool(getattr(self.params,"planing_r4_link_beta",False));controls["numeric"].Enabled=enabled;controls["slider"].Enabled=enabled
+    if hasattr(self,"show_bow_sections_check"):self.show_bow_sections_check.Visible=False
+    enabled=bool(getattr(self.params,"planing_r5_bulwark_enabled",True))
+    for key in ["bulwark_height_aft_m","bulwark_height_bow_m","bulwark_lean_deg"]:
+        controls=self.parameter_controls.get("planing_r5_"+key)
+        if controls:controls["numeric"].Enabled=enabled;controls["slider"].Enabled=enabled
+
+
+def r3_on_hull_type_changed(self,sender=None,event=None):
+    if getattr(self,"r3_syncing_type",False):
+        return
+    try:
+        self.r3_set_hull_type("planing" if int(self.hull_type_dropdown.SelectedIndex) == 1 else "vessel")
+    except Exception as error:
+        self.r3_syncing_type = True
+        self.hull_type_dropdown.SelectedIndex = 1 if r3_is_planing(self.params) else 0
+        self.r3_syncing_type = False
+        self.status_label.Text = u"Không đổi loại tàu: %s"%TEXT_TYPE(error)
+
+
+def r3_cache_keys():
+    return [FINAL_HULL_OBJECTS_STICKY_KEY,FINAL_HULL_LINES_STICKY_KEY,FINAL_HULL_IS_HALF_STICKY_KEY,
+            LINESPLAN_SOURCE_STICKY_KEY,LINESPLAN_DATA_STICKY_KEY,LINESPLAN_2D_STICKY_KEY,SURVEY_STICKY_KEY,
+            HIDDEN_LINESPLAN_SOURCE_STICKY_KEY,"MODEL112_SURVEY_SECTION_OVERLAY","MODEL112_R5_CURVATURE_COMB"]
+
+
+def r3_collect_guids(value,result):
+    if isinstance(value,System.Guid):
+        result.add(value)
+    elif isinstance(value,dict):
+        for v in value.values():
+            r3_collect_guids(v,result)
+    elif isinstance(value,(tuple,list)):
+        for v in value:
+            r3_collect_guids(v,result)
+
+
+def r3_clear_reports(self):
+    self.coordinate_table_data = None
+    self.last_hydro_results,self.last_hydro_signature = [],None
+    self.survey_hydro_results,self.survey_hydro_signature = [],None
+    self.survey_geometry_results,self.survey_geometry_signature = [],None
+    self.survey_model_surfaces = {}
+    self.survey_hydro_report_area.Text = u"Chưa tính thủy tĩnh khảo sát cho loại thân hiện tại."
+    self.survey_geometry_report_area.Text = u"Chưa khảo sát hình học cho loại thân hiện tại."
+    self.hydro_report_area.Text = u"Chưa tính thủy tĩnh cho loại thân hiện tại."
+    self.survey_heatmap_area.Content = forms.Label(Text=u"Chưa có Heatmap cho loại thân hiện tại.")
+
+
+def r3_set_hull_type(self,hull_type,reset=False):
+    if getattr(self,"r3_operation_busy",0):
+        raise ValueError(u"Đang dựng hoặc tính toán; đổi loại tàu sau khi tác vụ hiện tại kết thúc.")
+    hull_type = "planing" if hull_type == "planing" else "vessel"
+    old = "planing" if r3_is_planing(self.params) else "vessel"
+    if hull_type == old and not reset:
+        sc.sticky[R3_HULL_TYPE_KEY] = hull_type
+        return
+    self.preview_timer.Stop()
+    if hasattr(self,"r3_res_timer"):
+        self.r3_res_timer.Stop()
+        self.r3_res_running = False
+    clear_sticky_objects(PREVIEW_STICKY_KEY)
+    self.restore_preview_background()
+    if not reset:
+        self.r3_profiles[old] = copy.deepcopy(self.params)
+    state = dict((key,sc.sticky[key]) for key in r3_cache_keys() if key in sc.sticky)
+    ids = set()
+    for value in state.values():
+        r3_collect_guids(value,ids)
+    hidden = []
+    for oid in ids:
+        obj = sc.doc.Objects.FindId(oid)
+        if obj is not None and not obj.IsHidden:
+            if sc.doc.Objects.Hide(oid,True):
+                hidden.append(oid)
+    self.r3_type_caches[old] = (state,hidden)
+    for key in r3_cache_keys():
+        sc.sticky.pop(key,None)
+    if hull_type in self.r3_type_caches and not reset:
+        target_state,was_hidden = self.r3_type_caches[hull_type]
+        for key,value in target_state.items():
+            sc.sticky[key] = value
+        for oid in was_hidden:
+            sc.doc.Objects.Show(oid,True)
+    self._hidden_linesplan_source_ids = list(sc.sticky.get(HIDDEN_LINESPLAN_SOURCE_STICKY_KEY,[]) or [])
+    self._hidden_preview_final_ids = []
+    self.params = r3_default_params(hull_type) if reset else copy.deepcopy(
+                    self.r3_profiles.get(hull_type) or r3_default_params(hull_type))
+    sc.sticky[R3_HULL_TYPE_KEY] = hull_type
+    self.r3_syncing_type = True
+    self.hull_type_dropdown.SelectedIndex = 1 if hull_type == "planing" else 0
+    self.r3_syncing_type = False
+    self.r3_rebuild_parameters()
+    self.r3_clear_reports()
+    self.r3_res_rows,self.r3_res_choices = [],[]
+    self.r3_res_case.DataStore = []
+    self.r3_res_report.Text = u"Chưa có kết quả sức cản cho loại thân/bộ tham số vừa chọn."
+    self.r3_res_type_label.Text = (u"Planing Hull: Savitsky, cùng tải và trọng tâm, hình học lấy từ mode 1."
+        if hull_type == "planing" else u"Vessel: dùng khảo sát hình học/thủy tĩnh. Bộ tính Savitsky không áp dụng cho nhánh này.")
+    # Refresh the existing matrix values to the selected ship's preset, not Vessel ranges.
+    for field in self.survey_beta_inputs:
+        field.MaxValue = max(float(field.MaxValue),self.params.deadrise_slider_max)
+        field.MinValue = self.params.deadrise_slider_min
+        field.MaxValue = self.params.deadrise_slider_max
+    for field in self.survey_alpha_inputs:
+        field.MaxValue = max(float(field.MaxValue),self.params.bow_rake_slider_max)
+        field.MinValue = self.params.bow_rake_slider_min
+        field.MaxValue = self.params.bow_rake_slider_max
+    for field,values in [(self.survey_beta_inputs,self.params.survey_default_deadrise_values),
+                         (self.survey_alpha_inputs,self.params.survey_default_bow_rake_values)]:
+        for i,value in enumerate(values):
+            field[i].Value = value
+    self.survey_beta_count.Value = len(self.params.survey_default_deadrise_values)
+    self.survey_alpha_count.Value = len(self.params.survey_default_bow_rake_values)
+    self.update_survey_base_summary()
+    self.update_hydro_base_summary()
+    self.update_linesplan_base_summary()
+    self.document_summary_label.Text = u"V22 | Document: %s | Loại tàu: %s | Dùng chung 4 mode"%(document_unit_name(),hull_type)
+    self.status_label.Text = u"Đã chọn %s; giữ nguyên mode đang mở, tham số và nguồn tính đã đổi theo loại thân."%hull_type
+    sc.doc.Views.Redraw()
+    if hasattr(self,"r6_table_host"):self.r6_render_table([])
+
+
+def r3_on_reset(self,sender=None,event=None):
+    if r3_is_planing(self.params):self.r5_apply_preset(sender,event)
+    else:self.r3_set_hull_type("vessel",reset=True)
+
+
+def r3_reset_document(self):
+    self.r3_profiles,self.r3_type_caches = {},{}
+    if hasattr(self,"r3_res_timer"):
+        self.r3_res_timer.Stop()
+    self.r3_res_running = False
+    self.r3_res_rows,self.r3_res_choices = [],[]
+    self.r3_res_doc = int(sc.doc.RuntimeSerialNumber)
+    if hasattr(self,"r3_res_report"):
+        self.r3_res_report.Text = u"Đã đổi tài liệu; nguồn và kết quả cũ không còn hiệu lực."
+        self.r3_res_case.DataStore = []
+    if hasattr(self,"r6_table_host"):self.r6_render_table([])
+
+
+def r3_on_closed(self,sender=None,event=None):
+    if hasattr(self,"r3_res_timer"):
+        self.r3_res_timer.Stop()
+    self.r3_res_running = False
+    for state,hidden in getattr(self,"r3_type_caches",{}).values():
+        for oid in hidden:
+            sc.doc.Objects.Show(oid,True)
+
+
+def r3_on_numeric_changed(self,key):
+    if self.updating_controls:
+        return
+    self.r3_original_numeric_changed(key)
+    self.r4_after_change(key)
+
+
+def r3_on_slider_changed(self,key):
+    if self.updating_controls:
+        return
+    self.r3_original_slider_changed(key)
+    self.r4_after_change(key)
+
+
+def r3_locked_operation(original):
+    def run(self,*args,**kwargs):
+        self.r3_operation_busy = getattr(self,"r3_operation_busy",0)+1
+        self.hull_type_dropdown.Enabled = False
+        try:
+            return original(self,*args,**kwargs)
+        finally:
+            self.r3_operation_busy -= 1
+            if not self.r3_operation_busy:
+                self.hull_type_dropdown.Enabled = True
+    return run
+
+
+def r4_bezier(controls,t):
+    rows = [tuple(v) for v in controls]
+    while len(rows) > 1:
+        rows = [r3_mix(a,b,t) for a,b in zip(rows,rows[1:])]
+    return rows[0]
+
+def r4_bezier_jet(c,t):
+    n = len(c)-1
+    first = [tuple(n*(b[j]-a[j]) for j in range(len(a))) for a,b in zip(c,c[1:])]
+    second = [tuple((n-1)*(b[j]-a[j]) for j in range(len(a))) for a,b in zip(first,first[1:])]
+    return r4_bezier(c,t),r4_bezier(first,t),r4_bezier(second,t)
+
+def r4_hermite(a,b,da,db,dda,ddb,h):
+    return [tuple(a),tuple(a[j]+h*da[j]/5. for j in range(len(a))),
+        tuple(a[j]+2.*h*da[j]/5.+h*h*dda[j]/20. for j in range(len(a))),
+        tuple(b[j]-2.*h*db[j]/5.+h*h*ddb[j]/20. for j in range(len(b))),
+        tuple(b[j]-h*db[j]/5. for j in range(len(b))),tuple(b)]
+
+def r4_scalar(nodes):
+    return [(a[0],b[0],r4_hermite((a[1],),(b[1],),(a[2],),(b[2],),
+            (a[3],),(b[3],),b[0]-a[0])) for a,b in zip(nodes,nodes[1:])]
+
+def r4_scalar_at(pieces,x):
+    a,b,c = pieces[-1]
+    for segment in pieces:
+        if x <= segment[1]+1e-12:
+            a,b,c = segment
+            break
+    t = max(0.,min(1.,(x-a)/(b-a)))
+    v,d,dd = r4_bezier_jet(c,t)
+    return v[0],d[0]/(b-a),dd[0]/((b-a)**2)
+
+def r4_width_curve(x0,xm,xe,y0,ym,angle,fullness):
+    span=xe-xm
+    edge=span*math.tan(math.radians(angle))/5.
+    if not ym/3.-1e-10 <= edge <= ym+1e-10:
+        low=math.degrees(math.atan(5.*ym/(3.*span)));high=math.degrees(math.atan(5.*ym/span))
+        raise ValueError(u"Đường bằng: để không lõm/gãy, góc vào cần trong [%.2f; %.2f] độ với các trạm/rộng đang chọn."%(low,high))
+    lo,hi=.5*(ym+edge),min(ym,2.*edge)
+    middle=lo+(hi-lo)*fullness
+    aft=r4_hermite((y0,),(ym,),(0.,),(0.,),(0.,),(0.,),xm-x0)
+    fore=[(ym,),(ym,),(ym,),(middle,),(edge,),(0.,)]
+    return [(x0,xm,aft),(xm,xe,fore)]
+
+def r4_curve_from_function(breaks,fn):
+    controls = []
+    for a,b in zip(breaks,breaks[1:]):
+        va,da,dda = fn(a)
+        vb,db,ddb = fn(b)
+        c = r4_hermite(va,vb,da,db,dda,ddb,b-a)
+        controls.extend(c if not controls else c[1:])
+    return controls
+
+def r4_knots(breaks):
+    return [breaks[0]]*5+[v for t in breaks[1:-1] for v in [t]*5]+[breaks[-1]]*5
+
+def r4_nurbs_jet(controls,breaks,t):
+    index = len(breaks)-2
+    for i in range(len(breaks)-1):
+        if t <= breaks[i+1]+1e-12:
+            index = i
+            break
+    a,b = breaks[index:index+2]
+    c = controls[index*5:index*5+6]
+    v,d,dd = r4_bezier_jet(c,max(0.,min(1.,(t-a)/(b-a))))
+    return v,tuple(x/(b-a) for x in d),tuple(x/((b-a)**2) for x in dd)
+
+def r4_split_bezier(c,t):
+    work = list(c)
+    left,right = [work[0]],[work[-1]]
+    while len(work)>1:
+        work = [r3_mix(a,b,t) for a,b in zip(work,work[1:])]
+        left.append(work[0]);right.append(work[-1])
+    return left,list(reversed(right))
+
+def r4_bezier_segment(c,a,b):
+    left,unused = r4_split_bezier(c,b)
+    if a <= 0.:
+        return left
+    unused,right = r4_split_bezier(left,a/b)
+    return right
+
+def r4_section_row(a,b,p,bottom):
+    dy,dz = b[1]-a[1],b[2]-a[2]
+    distance = math.sqrt(dy*dy+dz*dz)
+    chord = math.atan2(dz,dy)
+    lo = p["bottom_keel_offset_deg"] if bottom else p["side_chine_offset_deg"]
+    hi = p["bottom_chine_offset_deg"] if bottom else p["side_sheer_offset_deg"]
+    da,db = chord+math.radians(lo),chord+math.radians(hi)
+    h = distance*p["section_handle"]
+    va,vb = (b[0]-a[0],5.*h*math.cos(da),5.*h*math.sin(da)),(b[0]-a[0],5.*h*math.cos(db),5.*h*math.sin(db))
+    return r4_hermite(a,b,va,vb,(0.,0.,0.),(0.,0.,0.),1.)
+
+def r4_stem_at_x(controls,x):
+    lo,hi = 0.,1.
+    for unused in range(50):
+        t = (lo+hi)*.5
+        if r4_bezier(controls,t)[0] < x:
+            lo = t
+        else:
+            hi = t
+    return r4_bezier(controls,(lo+hi)*.5)
+
+R4_FIELDS = [
+ (u'length_m', u'length', u'Chiều dài bao L', 2.0, 100.0, 0.1, u'm', u'Dimensions', 3, u'P01 / Ld. X=0 ở bao đuôi; đỉnh mũi X=L.'),
+ (u'beam_m', u'beam', u'Rộng sheer lớn nhất B_S', 0.3, 30.0, 0.025, u'm', u'Dimensions', 4, u'P02 / 2Bmax PDF. Toàn rộng, không phải nửa rộng.'),
+ (u'depth_m', u'depth', u'Cao sheer CHÍNH tại mũi H_F', 0.2, 15.0, 0.025, u'm', u'Dimensions', 3, u'Không gồm mạn giả. G0: 1,325 m + mạn giả 0,050 m = mép trên 1,375 m.'),
+ (u'stern_height_ratio', u'planing_r4_stern_height_ratio', u'Cao keel đuôi / H_F', 0.0, 0.3, 0.005, u'H_F', u'Stern', 3, u'Tv/H_F. Cao độ ky tại transom.'),
+ (u'transom_rake_deg', u'planing_r4_transom_rake_deg', u'Nghiêng transom từ đứng', -15.0, 20.0, 0.5, u'độ', u'Stern', 1, u'Dương: đỉnh transom dịch về mũi. Âm: đỉnh dịch về đuôi. Bao đuôi luôn ở X=0.'),
+ (u'run_ratio', u'planing_r4_run_ratio', u'Kết thúc keel thẳng x_R/L', 0.2, 0.75, 0.005, u'L', u'Research', 4, u'P07 / Ll. Tọa độ từ bao đuôi; không phải số sườn fairing.'),
+ (u'bottom_rocker_deg', u'planing_r4_bottom_rocker_deg', u'Tiếp tuyến keel đuôi XZ', -2.0, 3.0, 0.1, u'độ', u'Research', 1, u'Kt quy đổi: góc có dấu với phương X nằm ngang.'),
+ (u'forefoot_ratio', u'planing_r4_forefoot_ratio', u'Chân mũi / chine cuối x_F/L', 0.76, 0.98, 0.002, u'L', u'Research', 4, u'P08. Chine chính kết thúc tại F trên master keel-stem. Không ép F từ alpha.'),
+ (u'chine_join_height_ratio', u'planing_r5_forefoot_height_m', u'Cao điểm chine gặp stem z_F', 0.1, 12.0, 0.01, u'm', u'Research', 4, u'Điểm cuối chine chính trên keel-stem. Đây là cao độ theo baseline, không gồm mạn giả.'),
+ (u'rake_deg', u'bow_rake_angle', u'Góc sống mũi alpha', 5.0, 70.0, 0.5, u'độ', u'Research', 2, u'Góc tiếp tuyến từ phương đứng tại đỉnh stem của SHEER CHÍNH, ngay dưới mạn giả. Tổ hợp F/alpha không cho mũi lõm sẽ bị chặn.'),
+ (u'forefoot_tangent_deg', u'planing_r4_forefoot_tangent_deg', u'Tiếp tuyến keel tại F', 5.0, 65.0, 0.5, u'độ', u'Research', 1, u'Ka: đo từ phương X trong XZ; keel và stem cùng tiếp tuyến tại F.'),
+ (u'keel_stem_handle_ratio', u'planing_r4_keel_stem_handle_ratio', u'Độ mềm stem tại F', 0.05, 0.95, 0.025, u'tỷ lệ', u'Research', 3, u'Tỷ lệ của handle khả thi; giữ tiếp tuyến và độ cong không lõm. Giá trị thực theo mét nằm trong phiếu QA.'),
+ (u'stem_tip_handle_ratio', u'planing_r4_stem_tip_handle_ratio', u'Độ mềm stem tại đỉnh', 0.05, 0.95, 0.025, u'tỷ lệ', u'Research', 3, u'Tỷ lệ của handle khả thi; giữ tiếp tuyến và độ cong không lõm. Giá trị thực theo mét nằm trong phiếu QA.'),
+ (u'chine_beam_m', u'planing_r4_chine_beam_m', u'Rộng chine lớn nhất B_C', 0.1, 30.0, 0.025, u'm', u'Chine and Sheer', 4, u'P13. Toàn rộng tại cực đại thực của đường; phải nhỏ hơn B_S.'),
+ (u'chine_stern_factor', u'planing_r4_chine_stern_factor', u'Rộng chine đuôi / B_C', 0.65, 1.0, 0.005, u'tỷ lệ', u'Chine and Sheer', 3, u'P14 / To: B_C_T = tỷ lệ × B_C. Cao độ đuôi được tính theo beta_T.'),
+ (u'chine_max_ratio', u'planing_r4_chine_max_ratio', u'Vị trí rộng chine nhất x_BC/L', 0.25, 0.72, 0.005, u'L', u'Chine and Sheer', 4, u'P15. Đường đi đúng qua (x_BC, B_C/2), tiếp tuyến Y bằng 0.'),
+ (u'beta_deg', u'deadrise_midship_angle', u'Góc vát đáy đuôi beta_T', 0.0, 40.0, 0.5, u'độ', u'Chine and Sheer', 2, u'P16 / Tp: góc dây cung keel-chine trong mặt chiếu YZ tại transom. Biến beta của mode 4 là beta_T.'),
+ (u'beta_mid_deg', u'planing_r4_beta_mid_deg', u'Góc vát đáy tại trạm beta_M', 0.0, 55.0, 0.5, u'độ', u'Chine and Sheer', 2, u'P17: góc secant keel-chine tại x_beta. Bỏ liên kết beta_M=beta_T để tạo đáy biến thiên.'),
+ (u'beta_station_ratio', u'planing_r4_beta_station_ratio', u'Trạm đo beta_M x_beta/L', 0.2, 0.75, 0.005, u'L', u'Chine and Sheer', 4, u'Xc / trạm trong Excel. Không mặc định trạm thật luôn ở L/2.'),
+ (u'chine_fullness', u'planing_r4_chine_fullness', u'Độ đầy chine XY q_CY', 0.0, 1.0, 0.025, u'tỷ lệ', u'Chine and Sheer', 3, u'Độ đầy của một đoạn mũi bậc 5, bị ràng buộc không đổi dấu độ cong hình chiếu bằng.'),
+ (u'chine_entry_xy_deg', u'planing_r4_chine_entry_xy_deg', u'Góc vào chine XY tại F', 1.0, 65.0, 0.5, u'độ', u'Chine and Sheer', 2, u'Ct/Cbb quy đổi: độ lớn góc với X; dY/dX âm khi tiến tới F.'),
+ (u'chine_entry_xz_deg', u'planing_r4_chine_entry_xz_deg', u'Góc vào chine XZ tại F', -5.0, 35.0, 0.5, u'độ', u'Chine and Sheer', 2, u'P20 thay bằng góc tiếp tuyến có thể đo trực tiếp. Không ép góc này bằng góc stem.'),
+ (u'chine_stern_xz_deg', u'planing_r5_chine_stern_xz_deg', u'Tiếp tuyến chine đuôi XZ', -5.0, 15.0, 0.25, u'độ', u'Chine and Sheer', 2, u'Góc với X. Điều khiển độ nâng dọc của chine từ đuôi, độc lập với rocker của ky.'),
+ (u'strake_bend_ratio', u'planing_r5_strake_bend_ratio', u'Gân bắt đầu thu về mũi x/L', 0.25, 0.70, 0.01, u'L', u'Chine and Sheer', 3, u'Trước trạm này các gân giữ Y và bề rộng cố định; sau đó thu trơn về trước.'),
+ (u'sheer_stern_height_ratio', u'planing_r5_sheer_aft_height_m', u'Cao sheer chính đuôi H_T', 0.15, 15.0, 0.01, u'm', u'Advanced', 4, u'Cao độ đầu sheer chính tại transom. Mạn giả có chiều cao riêng.'),
+ (u'sheer_stern_factor', u'planing_r4_sheer_stern_factor', u'Rộng sheer đuôi / B_S', 0.65, 1.0, 0.005, u'tỷ lệ', u'Advanced', 3, u'P05 / 2Th. Toàn rộng tại đầu sheer trên transom, không phải trạm X=0 nếu transom nghiêng.'),
+ (u'sheer_max_ratio', u'planing_r4_sheer_max_ratio', u'Vị trí rộng sheer nhất x_BS/L', 0.25, 0.72, 0.005, u'L', u'Advanced', 4, u'P06 / XBmax. Cực đại thật; không lấy đỉnh control polygon làm Bmax.'),
+ (u'sheer_fullness', u'planing_r4_sheer_fullness', u'Độ đầy sheer XY q_SY', 0.0, 1.0, 0.025, u'tỷ lệ', u'Advanced', 3, u'Độ đầy của một đoạn mũi bậc 5, bị ràng buộc không đổi dấu độ cong hình chiếu bằng.'),
+ (u'sheer_entry_xy_deg', u'planing_r4_sheer_entry_xy_deg', u'Góc vào sheer XY tại đỉnh', 5.0, 72.0, 0.5, u'độ', u'Advanced', 2, u'De/Ea: góc với phương X trên hình chiếu bằng.'),
+ (u'sheer_entry_xz_deg', u'planing_r4_sheer_entry_xz_deg', u'Tiếp tuyến sheer mũi XZ', -5.0, 18.0, 0.5, u'độ', u'Advanced', 2, u'Sb quy đổi: góc có dấu với phương X; không dùng trực tiếp góc đo từ đứng trong PDF.'),
+ (u'sheer_stern_xz_deg', u'planing_r4_sheer_stern_xz_deg', u'Tiếp tuyến sheer đuôi XZ', -7.0, 7.0, 0.25, u'độ', u'Advanced', 2, u'St quy đổi sang góc từ phương X. Có thể tạo sheer thẳng, lõm hoặc đổi cong.'),
+ (u'sheer_sag_ratio', u'planing_r4_sheer_sag_ratio', u'Võng sheer tại trạm / H_F', -0.08, 0.18, 0.005, u'H_F', u'Advanced', 4, u'P21: độ lệch so với dây cung ở trạm khống chế. Dương võng xuống; âm vồng lên.'),
+ (u'sheer_sag_position', u'planing_r4_sheer_sag_position', u'Trạm võng trên chiều dài sheer', 0.2, 0.75, 0.005, u'tỷ lệ', u'Advanced', 4, u'P22 / Xs: tỷ lệ từ đầu sheer đuôi tới đỉnh mũi. Đây là trạm khống chế độ võng, không luôn là điểm thấp nhất Z.'),
+ (u'bottom_keel_offset_deg', u'planing_r4_bottom_keel_offset_deg', u'Lệch tiếp tuyến đáy tại keel', -12.0, 12.0, 0.5, u'độ', u'Method', 2, u'Mk tương đối: 0 cho tiếp tuyến song song dây cung đáy; khác 0 tạo tiết diện đáy cong.'),
+ (u'bottom_chine_offset_deg', u'planing_r4_bottom_chine_offset_deg', u'Lệch tiếp tuyến đáy tại chine', -12.0, 12.0, 0.5, u'độ', u'Method', 2, u'Mwd tương đối với dây cung đáy. Góc secant beta vẫn là ràng buộc ở hai mép.'),
+ (u'side_chine_offset_deg', u'planing_r4_side_chine_offset_deg', u'Lệch tiếp tuyến mạn tại chine', -20.0, 20.0, 0.5, u'độ', u'Method', 2, u'Mwu tương đối với dây cung mạn. Giá trị dương xoay tiếp tuyến về phương Z.'),
+ (u'side_sheer_offset_deg', u'planing_r4_side_sheer_offset_deg', u'Lệch tiếp tuyến mạn tại sheer', -20.0, 20.0, 0.5, u'độ', u'Method', 2, u'MD tương đối với dây cung mạn; điều khiển loe/thu phần trên tiết diện.'),
+ (u'section_handle', u'planing_r4_section_handle', u'Handle tiết diện / dây cung', 0.1, 0.24, 0.005, u'tỷ lệ', u'Method', 3, u'0,20 và các góc lệch 0 tạo tiết diện thẳng. Thay cùng góc lệch để điều khiển độ cong.'),
+ (u'strake_count', u'planing_r5_strake_count', u'Số gân dọc MỖI MẠN', 0.0, 3.0, 1.0, u'gân', u'Chine and Sheer', 0, u'Một chine chính + 2 mép/gân. Hai gân tạo tổng 5 đường gãy mỗi mạn.'),
+ (u'transom_corner_radius_m', u'planing_r5_transom_corner_radius_m', u'Kích thước bo góc mạn–đuôi R', 0.0, 0.6, 0.01, u'm', u'Stern', 3, u'Bo G1 bằng dải Bézier gần cung tròn; không bo mép đáy–transom. R=0 cho mẫu Savitsky đối chiếu.'),
+ (u'bulwark_height_aft_m', u'planing_r5_bulwark_height_aft_m', u'Cao mạn giả tại đuôi', 0.0, 1.0, 0.005, u'm', u'Advanced', 3, u'Tấm phụ trên sheer chính; không tham gia vỏ kín tính thủy tĩnh.'),
+ (u'bulwark_height_bow_m', u'planing_r5_bulwark_height_bow_m', u'Cao mạn giả tại mũi', 0.0, 1.0, 0.005, u'm', u'Advanced', 3, u'G0 có dải khoảng 50 mm. Thay chiều cao không được đổi H_F của vỏ chính.'),
+ (u'bulwark_lean_deg', u'planing_r5_bulwark_lean_deg', u'Nghiêng mạn giả ra ngoài', -15.0, 20.0, 0.5, u'độ', u'Advanced', 1, u'Dương nghiêng ra ngoài; độ loe được thu về 0 ở đỉnh mũi.'),
+ (u'strake1_position_ratio', u'planing_r5_strake1_position_ratio', u'Vị trí gân đoạn thẳng / (B_C/2)', 0.1, 0.9, 0.01, u'B_C/2', u'Chine and Sheer', 3, u'Vị trí ngang; hai gân không được chồng nhau.'),
+ (u'strake1_width_m', u'planing_r5_strake1_width_m', u'Rộng gân tại đuôi', 0.01, 0.25, 0.005, u'm', u'Chine and Sheer', 3, u'Rộng theo Y tại đoạn chạy thẳng. Giữ nguyên tới trạm bắt đầu thu; sau đó thu mềm theo đáy.'),
+ (u'strake1_height_m', u'planing_r5_strake1_height_m', u'Hạ mép ngoài gân', 0.0, 0.08, 0.002, u'm', u'Chine and Sheer', 3, u'Hạ thêm mép ngoài so với mặt gân ngang. Giới hạn <= 0,5 × rộng gân.'),
+ (u'strake1_start_ratio', u'planing_r5_strake1_start_ratio', u'Bắt đầu gân x/L', 0.0, 0.5, 0.01, u'L', u'Chine and Sheer', 3, u'0: gân chạy từ transom; khác 0: thu mềm từ trạm này.'),
+ (u'strake1_end_ratio', u'planing_r5_strake1_end_ratio', u'Kết thúc gân nổi x/L', 0.55, 0.95, 0.01, u'L', u'Chine and Sheer', 3, u'Gân hòa vào đáy và đường đặc trưng dừng tại trạm này. Biên phân mảnh mặt phía trước không phải gân.'),
+ (u'strake1_taper_ratio', u'planing_r5_strake1_taper_ratio', u'Chiều dài thu mỗi đầu / L', 0.015, 0.2, 0.005, u'L', u'Chine and Sheer', 3, u'Quy luật thu C2; không đóng gân đột ngột bằng mặt đứng.'),
+ (u'strake1_sweep_ratio', u'planing_r5_strake1_sweep_ratio', u'Dịch ngang dần về mũi', -0.1, 0.1, 0.005, u'B_C/2', u'Chine and Sheer', 3, u'Dịch ngang chỉ ở đoạn thu phía trước. Đoạn sau luôn thẳng theo X; kiểm tra khoảng cách với chine và gân khác.'),
+ (u'strake1_shelf_deg', u'planing_r5_strake1_shelf_deg', u'Nghiêng mặt gân so với ngang', -8.0, 8.0, 0.5, u'độ', u'Chine and Sheer', 1, u'0: mặt gân gần ngang; chiều cao bổ sung điều khiển mép ngoài.'),
+ (u'strake2_position_ratio', u'planing_r5_strake2_position_ratio', u'Vị trí gân đoạn thẳng / (B_C/2)', 0.1, 0.9, 0.01, u'B_C/2', u'Chine and Sheer', 3, u'Vị trí ngang; hai gân không được chồng nhau.'),
+ (u'strake2_width_m', u'planing_r5_strake2_width_m', u'Rộng gân tại đuôi', 0.01, 0.25, 0.005, u'm', u'Chine and Sheer', 3, u'Rộng theo Y tại đoạn chạy thẳng. Giữ nguyên tới trạm bắt đầu thu; sau đó thu mềm theo đáy.'),
+ (u'strake2_height_m', u'planing_r5_strake2_height_m', u'Hạ mép ngoài gân', 0.0, 0.08, 0.002, u'm', u'Chine and Sheer', 3, u'Hạ thêm mép ngoài so với mặt gân ngang. Giới hạn <= 0,5 × rộng gân.'),
+ (u'strake2_start_ratio', u'planing_r5_strake2_start_ratio', u'Bắt đầu gân x/L', 0.0, 0.5, 0.01, u'L', u'Chine and Sheer', 3, u'0: gân chạy từ transom; khác 0: thu mềm từ trạm này.'),
+ (u'strake2_end_ratio', u'planing_r5_strake2_end_ratio', u'Kết thúc gân nổi x/L', 0.55, 0.95, 0.01, u'L', u'Chine and Sheer', 3, u'Gân hòa vào đáy và đường đặc trưng dừng tại trạm này. Biên phân mảnh mặt phía trước không phải gân.'),
+ (u'strake2_taper_ratio', u'planing_r5_strake2_taper_ratio', u'Chiều dài thu mỗi đầu / L', 0.015, 0.2, 0.005, u'L', u'Chine and Sheer', 3, u'Quy luật thu C2; không đóng gân đột ngột bằng mặt đứng.'),
+ (u'strake2_sweep_ratio', u'planing_r5_strake2_sweep_ratio', u'Dịch ngang dần về mũi', -0.1, 0.1, 0.005, u'B_C/2', u'Chine and Sheer', 3, u'Dịch ngang chỉ ở đoạn thu phía trước. Đoạn sau luôn thẳng theo X; kiểm tra khoảng cách với chine và gân khác.'),
+ (u'strake2_shelf_deg', u'planing_r5_strake2_shelf_deg', u'Nghiêng mặt gân so với ngang', -8.0, 8.0, 0.5, u'độ', u'Chine and Sheer', 1, u'0: mặt gân gần ngang; chiều cao bổ sung điều khiển mép ngoài.'),
+ (u'strake3_position_ratio', u'planing_r5_strake3_position_ratio', u'Vị trí gân đoạn thẳng / (B_C/2)', 0.1, 0.9, 0.01, u'B_C/2', u'Chine and Sheer', 3, u'Vị trí ngang; hai gân không được chồng nhau.'),
+ (u'strake3_width_m', u'planing_r5_strake3_width_m', u'Rộng gân tại đuôi', 0.01, 0.25, 0.005, u'm', u'Chine and Sheer', 3, u'Rộng theo Y tại đoạn chạy thẳng. Giữ nguyên tới trạm bắt đầu thu; sau đó thu mềm theo đáy.'),
+ (u'strake3_height_m', u'planing_r5_strake3_height_m', u'Hạ mép ngoài gân', 0.0, 0.08, 0.002, u'm', u'Chine and Sheer', 3, u'Hạ thêm mép ngoài so với mặt gân ngang. Giới hạn <= 0,5 × rộng gân.'),
+ (u'strake3_start_ratio', u'planing_r5_strake3_start_ratio', u'Bắt đầu gân x/L', 0.0, 0.5, 0.01, u'L', u'Chine and Sheer', 3, u'0: gân chạy từ transom; khác 0: thu mềm từ trạm này.'),
+ (u'strake3_end_ratio', u'planing_r5_strake3_end_ratio', u'Kết thúc gân nổi x/L', 0.55, 0.95, 0.01, u'L', u'Chine and Sheer', 3, u'Gân hòa vào đáy và đường đặc trưng dừng tại trạm này. Biên phân mảnh mặt phía trước không phải gân.'),
+ (u'strake3_taper_ratio', u'planing_r5_strake3_taper_ratio', u'Chiều dài thu mỗi đầu / L', 0.015, 0.2, 0.005, u'L', u'Chine and Sheer', 3, u'Quy luật thu C2; không đóng gân đột ngột bằng mặt đứng.'),
+ (u'strake3_sweep_ratio', u'planing_r5_strake3_sweep_ratio', u'Dịch ngang dần về mũi', -0.1, 0.1, 0.005, u'B_C/2', u'Chine and Sheer', 3, u'Dịch ngang chỉ ở đoạn thu phía trước. Đoạn sau luôn thẳng theo X; kiểm tra khoảng cách với chine và gân khác.'),
+ (u'strake3_shelf_deg', u'planing_r5_strake3_shelf_deg', u'Nghiêng mặt gân so với ngang', -8.0, 8.0, 0.5, u'độ', u'Chine and Sheer', 1, u'0: mặt gân gần ngang; chiều cao bổ sung điều khiển mép ngoài.')
+]
+
+R4_GROUPS = [
+ (u'Dimensions', u'Kích thước'),
+ (u'Research', u'Keel–mũi'),
+ (u'Chine and Sheer', u'Chine–gân'),
+ (u'Advanced', u'Sheer–mạn giả'),
+ (u'Stern', u'Đuôi'),
+ (u'Method', u'Tiết diện–QA')
+]
+
+def r4_line_report(shape):
+    d=r3_rail_data(shape);p=d["shape"];rails=dict(d["rails"]);L=p["length_m"];knots=d["knots"]
+    x=L*p["beta_station_ratio"]
+    k,c=[r3_curve_point_at_x(rails[key],knots,x) for key in ["KeelEdge","Chine_01_Lower"]]
+    beta=math.degrees(math.atan2(c[2]-k[2],c[1]-k[1]))
+    cc=r3_curve_point_at_x(rails["Chine_01_Lower"],knots,L*p["chine_max_ratio"])
+    ss=r3_curve_point_at_x(rails["Sheer"],knots,L*p["sheer_max_ratio"])
+    stem=d["stem_controls"];a,b=stem[-2:];alpha=math.degrees(math.atan2(b[0]-a[0],b[2]-a[2]))
+    concave=0;mins=[]
+    for i in range(301):
+        unused,der,kap=r5_curvature(d["master_body"],d["breaks"],i/300.,"XZ")
+        mins.append(kap)
+        if kap< -1e-6:concave+=1
+        pt,f,s=r4_bezier_jet(stem,i/300.)
+        cross=f[0]*s[2]-f[2]*s[0]
+        if cross< -1e-8:concave+=1
+    fore_positive=0
+    for key,ratio in [("Chine_01_Lower",p["chine_max_ratio"]),("Sheer",p["sheer_max_ratio"])]:
+        cps=rails[key]
+        for i in range(201):
+            t=i/200.;pt,der,kap=r5_curvature(cps,d["breaks"],t,"XY")
+            if pt[0]>L*ratio+1e-6 and kap>1e-6:fore_positive+=1
+    errors=[abs(2.*cc[1]-p["chine_beam_m"]),abs(2.*ss[1]-p["beam_m"]),abs(beta-p["beta_mid_deg"]),abs(alpha-p["rake_deg"])]
+    return dict(version=R3_VERSION,line_constraints_pass=max(errors)<1e-7 and concave==0 and fore_positive==0,
+        L_m=L,B_sheer_max_m=2.*ss[1],x_BS_m=ss[0],B_chine_max_m=2.*cc[1],x_BC_m=cc[0],
+        H_F_m=p["depth_m"],H_T_m=rails["Sheer"][0][2],
+        top_bulwark_bow_m=p["depth_m"]+(p["bulwark_height_bow_m"] if p["bulwark_enabled"] else 0.),
+        beta_T_deg=p["beta_deg"],beta_M_requested_deg=p["beta_mid_deg"],beta_M_measured_deg=beta,x_beta_m=x,
+        alpha_requested_deg=p["rake_deg"],alpha_measured_deg=alpha,chine_stem_gap_m=0.,
+        reverse_profile_curvature_samples=concave,unexpected_fore_XY_curvature_samples=fore_positive,
+        stem_handles_m=d["stem_handles_m"],strakes_per_side=p["strake_count"],break_edges_per_side=p["knuckle_count"],
+        nominal_corner_radius_m=p["transom_corner_radius_m"],
+        straight_prismatic_aft_limit_m=min(L*p["run_ratio"],L*p["chine_max_ratio"]),
+        native_join_status="NOT_RUN_BY_LINE_QA",savitsky_scope_reasons=r3_physics_scope(p))
+
+def r4_parameter_summary(params):
+    u=float(params.units_per_meter);beta=float(params.deadrise_midship_angle)
+    middle=beta if getattr(params,"planing_r4_link_beta",True) else float(params.planing_r4_beta_mid_deg)
+    count=int(getattr(params,"planing_r5_strake_count",0))
+    return (u"Planing R5 | L %.3f m | B_S %.4f m | B_C %.4f m | H_F chính %.3f m | beta_T/M %.2f°/%.2f° | alpha %.2f° | %d gân → %d đường gãy/mạn" %
+        (params.length/u,params.beam/u,params.planing_r4_chine_beam_m,params.depth/u,beta,middle,params.bow_rake_angle,count,1+2*count))
+
+def r4_build_tools(self):
+    root=forms.DynamicLayout();root.Spacing=drawing.Size(6,4);self.r4_tools=root
+    self.r5_preset_drop=forms.DropDown();self.r5_preset_drop.DataStore=[u"G0 Design Seed — 2 dải chine vỏ",u"Savitsky Reference — thân chuẩn đối chiếu",u"G0 + 2 gân nâng tới mũi"]
+    self.r5_preset_drop.SelectedIndex=0;self.r5_preset_drop.Width=360
+    row=forms.DynamicLayout();row.Spacing=drawing.Size(6,0)
+    apply=forms.Button(Text=u"Áp dụng mẫu");apply.Click+=self.r5_apply_preset
+    save=forms.Button(Text=u"Lưu tham số");save.Click+=self.r4_save_shape
+    load=forms.Button(Text=u"Nạp tham số R5");load.Click+=self.r4_open_shape
+    row.AddRow(r3_label(u"Mẫu khởi tạo"),self.r5_preset_drop,apply,save,load,None);root.AddRow(row)
+    self.r4_line_label=r3_label(u"R5: chọn mẫu → chỉnh đường → QA → dựng vỏ. G0 là mẫu gần hình đã đo, chưa inverse-fit đầy đủ.")
+    root.AddRow(self.r4_line_label);root.Visible=r3_is_planing(self.params)
+    return root
+
+def r4_build_beta_link(self,layout):
+    self.r4_link_beta_check=forms.CheckBox(Text=u"Giữ beta_M = beta_T (đáy cùng góc)")
+    self.r4_link_beta_check.Checked=bool(getattr(self.params,"planing_r4_link_beta",False));self.r4_link_beta_check.CheckedChanged+=self.r4_on_beta_link
+    layout.AddRow(self.r4_link_beta_check)
+    count=int(getattr(self.params,"planing_r5_strake_count",0))
+    layout.AddRow(r3_label(u"Một chine chính + %d gân = %d đường gãy mỗi mạn"%(count,1+2*count)))
+    self.r5_active_strake_drop=forms.DropDown();self.r5_active_strake_drop.DataStore=[u"Gân %d"%i for i in range(1,count+1)] if count else [u"Không có gân"]
+    self.r5_active_strake_drop.SelectedIndex=max(0,min(max(0,count-1),int(getattr(self.params,"planing_r5_active_strake",1))-1))
+    self.r5_active_strake_drop.Enabled=count>0;self.r5_active_strake_drop.Width=160
+    self.r5_active_strake_drop.SelectedIndexChanged+=self.r5_select_strake
+    row=forms.DynamicLayout();row.AddRow(r3_label(u"Gân đang hiệu chỉnh"),self.r5_active_strake_drop,None);layout.AddRow(row)
+
+def r4_on_beta_link(self,sender=None,event=None):
+    if self.updating_controls or not r3_is_planing(self.params):return
+    self.params.planing_r4_link_beta=bool(self.r4_link_beta_check.Checked)
+    self.r4_after_change("planing_r4_link_beta")
+    self.schedule_live_preview()
+
+def r4_after_change(self,key):
+    if not r3_is_planing(self.params) or self.updating_controls:return
+    self.r5_clear_comb()
+    if getattr(self.params,"planing_r4_link_beta",False):
+        self.params.planing_r4_beta_mid_deg=float(self.params.deadrise_midship_angle);self.refresh_parameter_control("planing_r4_beta_mid_deg")
+    self.params.total_knuckle_count_per_side=1+2*int(self.params.planing_r5_strake_count)
+    self.params.lower_chine_max_beam_ratio=self.params.planing_r4_chine_beam_m*self.params.units_per_meter/self.params.beam
+    if key=="planing_r5_strake_count":
+        self.params.planing_r5_active_strake=max(1,min(max(1,int(self.params.planing_r5_strake_count)),int(self.params.planing_r5_active_strake)))
+        self.r3_rebuild_parameters()
+    self.r3_apply_control_state()
+    self.r4_line_label.Text=u"Tham số đã đổi; chạy QA đường trước khi dựng vỏ."
+    if hasattr(self,"r5_qa_text"):self.r5_qa_text.Text=u"Kết quả QA cũ không còn đại diện cho bộ tham số hiện tại."
+    if getattr(self,"r3_res_rows",None):self.r3_res_status.Text=u"Hình học đã đổi; bảng sức cản là snapshot trước đó."
+
+def r4_check_lines(self,sender=None,event=None):
+    try:
+        self.r3_check_resistance_type();report=r4_line_report(r3_shape_from_params(self.params))
+        text=(u"B_S=%.4f m @ X %.4f; B_C=%.4f m @ X %.4f\nH_F chính=%.4f m; mép mạn giả mũi=%.4f m\nbeta_M=%.4f°; alpha=%.4f°\n%d gân → %d mép gãy/mạn; bo danh nghĩa %.3f m\nMẫu độ cong keel/stem lõm: %d; đổi cong XY ngoài ý muốn: %d\nHandle stem thực: %.4f / %.4f m\nĐường: %s. Kín vỏ native: chưa kiểm tra." %
+              (report["B_sheer_max_m"],report["x_BS_m"],report["B_chine_max_m"],report["x_BC_m"],report["H_F_m"],report["top_bulwark_bow_m"],
+               report["beta_M_measured_deg"],report["alpha_measured_deg"],report["strakes_per_side"],report["break_edges_per_side"],report["nominal_corner_radius_m"],
+               report["reverse_profile_curvature_samples"],report["unexpected_fore_XY_curvature_samples"],report["stem_handles_m"][0],report["stem_handles_m"][1],u"ĐẠT" if report["line_constraints_pass"] else u"CẦN CHỈNH"))
+        if hasattr(self,"r5_qa_text"):self.r5_qa_text.Text=text
+        self.r4_line_label.Text=u"QA đường: %s; %d gân, H_F chính %.3f m. Xem nhóm Tiết diện–QA để đọc chi tiết."%(u"ĐẠT" if report["line_constraints_pass"] else u"CẦN CHỈNH",report["strakes_per_side"],report["H_F_m"])
+        self.status_label.Text=u"Đã đo đường; chưa nghiệm thu kín vỏ."
+    except Exception as error:
+        self.r4_line_label.Text=u"Chưa dựng được: %s"%TEXT_TYPE(error)
+        if hasattr(self,"r5_qa_text"):self.r5_qa_text.Text=self.r4_line_label.Text
+
+def r4_create_lines(self,sender=None,event=None):
+    if not r3_is_planing(self.params):
+        return
+    self.create_hull_check.Checked = False
+    self.show_keel_check.Checked = True
+    self.show_chine_check.Checked = True
+    self.show_sheer_check.Checked = True
+    self.on_display_changed(None,None)
+    self.on_generate_final(sender,event)
+
+def r4_create_surfaces(self,sender=None,event=None):
+    if not r3_is_planing(self.params):
+        return
+    self.create_hull_check.Checked = True
+    self.show_keel_check.Checked = True
+    self.show_chine_check.Checked = True
+    self.show_sheer_check.Checked = True
+    self.on_display_changed(None,None)
+    self.on_generate_final(sender,event)
+
+def r4_save_shape(self,sender=None,event=None):
+    try:
+        self.r3_check_resistance_type();q=r3_shape_from_params(self.params);report=r4_line_report(q)
+        path=rs.SaveFileName(u"Lưu tham số Planing R6",u"JSON (*.json)|*.json||",None,"MODEL112_PLANING_R6.json")
+        if not path:return
+        payload=dict(schema="MODEL112_PLANING_R5_FIX3",version=R3_VERSION,units="metres_full_breadths_degrees",shape=q,line_report=report,
+                     mission_fields=dict((key,field.Text) for key,field in self.r3_mission_fields.items()),reference_fit_status="NOT_FULL_G0_INVERSE_FIT",
+                     resize_options=r7_options(self.params),resize_changes=getattr(self,"r7_last_resize_changes",[]))
+        with io.open(path,"w",encoding="utf-8") as f:f.write(TEXT_TYPE(json.dumps(payload,ensure_ascii=False,indent=2,sort_keys=True)))
+        self.status_label.Text=u"Đã lưu tham số R6 (tương thích hình học R5 FIX3/FIX4)."
+    except Exception as error:self.status_label.Text=u"Không lưu được: %s"%TEXT_TYPE(error)
+
+def r4_decode_shape(payload):
+    if payload.get("schema")!="MODEL112_PLANING_R5" or payload.get("units")!="metres_full_breadths_degrees":raise ValueError(u"Cần JSON R5 đúng đơn vị mét/toàn rộng/độ. R4 khác quy luật handle và cao độ; không nạp ngầm.")
+    source=dict(payload.get("shape",{}))
+    source.setdefault("chine_stern_xz_deg",float(source.get("bottom_rocker_deg",0.)))
+    source.setdefault("strake_bend_ratio",.55)
+    missing=set(r3_shape_defaults())-set(source)
+    if missing:raise ValueError(u"Thiếu biến: %s"%u", ".join(sorted(missing)))
+    q=r3_validate_shape(source);r3_rail_data(q);return q
+
+def r4_open_shape(self,sender=None,event=None):
+    try:
+        self.r3_check_resistance_type();path=rs.OpenFileName(u"Nạp bộ tham số Planing R5/R6",u"JSON (*.json)|*.json||")
+        if not path:return
+        with io.open(path,"r",encoding="utf-8-sig") as f:payload=json.load(f)
+        options=r7_decode_options(payload.get("resize_options"))
+        self.r5_apply_shape(r4_decode_shape(payload),payload.get("mission_fields"))
+        for key,value in options.items():setattr(self.params,"planing_r7_"+key,value)
+        self.r3_rebuild_parameters()
+    except Exception as error:self.status_label.Text=u"Không nạp được: %s"%TEXT_TYPE(error)
+
+def r4_add_transom_curves(geometry,units,baseline,force=False):
+    ids=[]
+    if not force and not getattr(PARAMS,"show_transom_frame",True):return ids
+    d=geometry["rail_data"]
+    for side in ([1] if PARAMS.create_half_model else [1,-1]):
+        for cps in d["transom_boundary"]:
+            oid=add_curve_on_layer(r3_curve([(x,side*y,z) for x,y,z in cps],[0.]*(len(cps)-1)+[1.]*(len(cps)-1),units,baseline),LAYER_TRANSOM_FRAME)
+            if oid is not None:ids.append(oid)
+        a=d["transom_boundary"][-1][-1];b=(a[0],0.,a[2])
+        oid=add_curve_on_layer(rg.LineCurve(rg.Point3d(a[0]*units,side*a[1]*units,a[2]*units+baseline),rg.Point3d(b[0]*units,0.,b[2]*units+baseline)),LAYER_TRANSOM_FRAME)
+        if oid is not None:ids.append(oid)
+    return ids
+
+
+def r5_keel_profile(x0,xr,xf,z0,zf,slope,end_slope):
+    span=xf-xr;zr=z0+(xr-x0)*slope;rise=zf-zr-slope*span
+    if rise<=0. or end_slope<=slope:raise ValueError(u"Keel: cần z_F cao hơn đoạn đáy kéo dài và tiếp tuyến F lớn hơn góc đáy đuôi.")
+    power=2.*(end_slope-slope)*span/rise-2.
+    if not 1.05 <= power <= 16.:
+        raise ValueError(u"Keel: phối hợp x_R, x_F, z_F và góc F không tạo đoạn nâng trơn; chỉnh góc F hoặc chiều dài đoạn nâng.")
+    def at(x):
+        s=max(0.,min(1.,(x-xr)/span))
+        if x<=xr:return z0+(x-x0)*slope,slope,0.
+        f=(power+1.)*s**power-power*s**(power+1.)
+        z=z0+(x-x0)*slope+(end_slope-slope)*span*(s**(power+1.)-power*s**(power+2.)/(power+2.))
+        dz=slope+(end_slope-slope)*f
+        dd=(end_slope-slope)/span*power*(power+1.)*s**(power-1.)*(1.-s)
+        return z,dz,dd
+    xs=[x0,xr]+[xr+span*i/6. for i in range(1,7)]
+    nodes=[(x,)+at(x) for x in xs]
+    nodes[-1]=(xf,zf,end_slope,0.)
+    return r4_scalar(nodes)
+
+def r5_convex_stem(F,tip,ka,alpha,qf,qt):
+    a=math.radians(ka);b=math.radians(90.-alpha)
+    dx,dz=tip[0]-F[0],tip[2]-F[2]
+    chord=math.atan2(dz,dx)
+    if not a+1e-5 < chord < b-1e-5:
+        raise ValueError(u"Stem không lõm: cần góc F < %.2f° và alpha < %.2f°; hoặc đổi x_F/z_F."%(math.degrees(chord),90.-math.degrees(chord)))
+    va,vb=(math.cos(a),0.,math.sin(a)),(math.cos(b),0.,math.sin(b))
+    span=math.hypot(dx,dz);sine=math.sin(b-a)
+    hf=min(.22*span,(math.sin(b)*dx-math.cos(b)*dz)/(2.*sine))*qf
+    ht=min(.22*span,(math.cos(a)*dz-math.sin(a)*dx)/(2.*sine))*qt
+    c=[F,tuple(F[j]+hf*va[j] for j in range(3)),tuple(F[j]+2.*hf*va[j] for j in range(3)),
+       tuple(tip[j]-2.*ht*vb[j] for j in range(3)),tuple(tip[j]-ht*vb[j] for j in range(3)),tip]
+    return c,hf,ht
+
+def r5_smooth(t):
+    t=max(0.,min(1.,t));return t*t*t*(10.-15.*t+6.*t*t)
+
+def r5_strake_fade(p,i,x):
+    pre="strake%d_"%i;f=x/p["length_m"];a,b,w=(p[pre+k] for k in ["start_ratio","end_ratio","taper_ratio"])
+    start=1. if a==0. else r5_smooth((f-a)/w)
+    return start*r5_smooth((b-f)/w)
+
+def r5_scalar_extended(pieces,x):
+    # A raked stern cuts the rails at different X. Continue the underlying
+    # section law smoothly behind a rail start instead of clamping its value.
+    a=pieces[0][0]
+    if x<a:
+        v,d,dd=r4_scalar_at(pieces,a);dx=x-a
+        return v+d*dx+.5*dd*dx*dx,d+dd*dx,dd
+    return r4_scalar_at(pieces,x)
+
+def r5_sample_curve(breaks,fn):
+    # One derivative jet per knot is shared by both adjoining spans.
+    jets=[]
+    h=1e-5
+    for t in breaks:
+        if t<h:
+            a,b,c,d=[fn(t+h*i) for i in range(4)]
+            first=tuple((-11.*a[j]+18.*b[j]-9.*c[j]+2.*d[j])/(6.*h) for j in range(len(a)))
+            second=tuple((2.*a[j]-5.*b[j]+4.*c[j]-d[j])/(h*h) for j in range(len(a)))
+        elif t>1.-h:
+            a,b,c,d=[fn(t-h*i) for i in range(4)]
+            first=tuple((11.*a[j]-18.*b[j]+9.*c[j]-2.*d[j])/(6.*h) for j in range(len(a)))
+            second=tuple((2.*a[j]-5.*b[j]+4.*c[j]-d[j])/(h*h) for j in range(len(a)))
+        else:
+            b,a,c=fn(t-h),fn(t),fn(t+h)
+            first=tuple((c[j]-b[j])/(2.*h) for j in range(len(a)))
+            second=tuple((c[j]-2.*a[j]+b[j])/(h*h) for j in range(len(a)))
+        jets.append((a,first,second))
+    out=[]
+    for i,(a,b) in enumerate(zip(breaks,breaks[1:])):
+        segment=r4_hermite(jets[i][0],jets[i+1][0],jets[i][1],jets[i+1][1],jets[i][2],jets[i+1][2],b-a)
+        out.extend(segment if not out else segment[1:])
+    return out
+
+def r5_clip_rail(data,cps,x0,x1):
+    def parameter(x):
+        lo,hi=0.,1.
+        for unused in range(48):
+            mid=.5*(lo+hi)
+            if r3_bspline_value(cps,data["knots"],mid)[0]<x:lo=mid
+            else:hi=mid
+        return .5*(lo+hi)
+    a,b=parameter(x0),parameter(x1)
+    if b-a<1e-9:raise ValueError(u"Gân không có chiều dài hiển thị.")
+    br=[0.]+[(t-a)/(b-a) for t in data["breaks"] if a+1e-10<t<b-1e-10]+[1.]
+    def at(t):
+        v,f,s=r4_nurbs_jet(cps,data["breaks"],a+(b-a)*t)
+        return v,tuple(x*(b-a) for x in f),tuple(x*(b-a)**2 for x in s)
+    return r4_curve_from_function(br,at),r4_knots(br)
+
+def r5_loft_net(d,a,b,row_fn):
+    breaks=d["breaks"]
+    count=len(row_fn(0.))
+    flat=r5_sample_curve(breaks,lambda t:tuple(v for point in row_fn(t) for v in point))
+    net=[[tuple(row[j*3:j*3+3]) for j in range(count)] for row in flat]
+    for i in range(len(net)):net[i][0],net[i][-1]=a[i],b[i]
+    net[0]=list(row_fn(0.));net[-1]=list(row_fn(1.))
+    net[0][0],net[0][-1]=a[0],b[0];net[-1][0],net[-1][-1]=a[-1],b[-1]
+    return net
+
+def r5_elevate(c,degree):
+    c=list(c)
+    while len(c)-1<degree:
+        n=len(c)
+        c=[c[0]]+[r3_mix(c[i],c[i-1],i/float(n)) for i in range(1,n)]+[c[-1]]
+    return c
+
+def r5_product(a,b):
+    n,m=len(a)-1,len(b)-1
+    def choose(n,k):return math.factorial(n)/float(math.factorial(k)*math.factorial(n-k))
+    out=[]
+    for k in range(n+m+1):
+        row=[0.]*len(b[0])
+        for i in range(max(0,k-m),min(n,k)+1):
+            j=k-i;factor=choose(n,i)*choose(m,j)/choose(n+m,k)*a[i]
+            for d in range(len(row)):row[d]+=factor*b[j][d]
+        out.append(tuple(row))
+    return out
+
+def r5_corner_arc(row,radius,side_derivatives=None):
+    pi=math.pi*.5
+    unit=r4_hermite((0.,1.),(-1.,0.),(-pi,0.),(0.,-pi),(0.,-pi*pi),(pi*pi,0.),1.)
+    smooth=[0.,0.,.3,.7,1.,1.]
+    out=[]
+    for a,b in unit:
+        out.append([(x+radius*smooth[j]*a,y+radius*smooth[j]*(b-1.),z) for j,(x,y,z) in enumerate(row)])
+    out[0]=list(row)
+    out[-1]=[(x-radius*smooth[j],y-radius*smooth[j],z) for j,(x,y,z) in enumerate(row)]
+    if side_derivatives is not None:
+        # Exact G1: start derivative is -k*R(v)*the actual side-U derivative.
+        # Its Bernstein product has degree 10; degree elevation retains identical boundary geometry.
+        base=r5_elevate(row,10);end=r5_elevate(out[-1],10)
+        R=[radius*w for w in smooth]
+        scale=(math.pi*.5)/max(1e-8,sum(abs(v[0]) for v in side_derivatives)/6.)
+        first=[tuple(-scale*x for x in v) for v in r5_product(R,side_derivatives)]
+        radii=[v[0] for v in r5_elevate([(v,) for v in R],10)]
+        columns=[]
+        for j in range(11):
+            rr=radii[j]
+            columns.append(r4_hermite(base[j],end[j],first[j],(0.,-pi*rr,0.),
+                                      (0.,-pi*pi*rr,0.),(pi*pi*rr,0.,0.),1.))
+        out=[list(c) for c in zip(*columns)]
+    return out
+
+def r5_cap_center(outlines):
+    low,high=-1e20,1e20
+    for controls in outlines:
+        for i in range(101):
+            v,der,unused=r4_bezier_jet(controls,i/100.)
+            y,z,dy,dz=v[1],v[2],der[1],der[2]
+            if abs(dy)>1e-10:
+                limit=z-y*dz/dy
+                if dy>0.:low=max(low,limit)
+                else:high=min(high,limit)
+            elif y*dz< -1e-9:raise ValueError(u"Transom có đường biên quay ngược.")
+    if not low<high-1e-7:raise ValueError(u"Gân/transom không có miền tạo cap không chồng; giảm cao gân hoặc góc tiết diện.")
+    return .5*(low+high)
+
+def r5_bulwark_geometry(d):
+    p=d["shape"]
+    if not p["bulwark_enabled"] or max(p["bulwark_height_aft_m"],p["bulwark_height_bow_m"])<=1e-10:return [],[]
+    lower=d["rails"][-1][1];br=d["breaks"]
+    def top(t):
+        x,y,z=r4_nurbs_jet(lower,br,t)[0];h=p["bulwark_height_aft_m"]+(p["bulwark_height_bow_m"]-p["bulwark_height_aft_m"])*t
+        return x,y+h*math.tan(math.radians(p["bulwark_lean_deg"]))*((1.-t)**2),z+h
+    upper=r5_sample_curve(br,top)
+    for i in [0,-1]:upper[i]=top(float(i== -1))
+    panels=[];curves=[]
+    for sign in [1,-1]:
+        net=[[a,b] for a,b in zip(lower,upper)]
+        panels.append(dict(name="bulwark_side_%s"%sign,grid=[[(x,sign*y,z) for x,y,z in row] for row in net],
+                           knots_u=d["knots"],order_u=6,order_v=2,side=sign,family="auxiliary",role="bulwark"))
+        curves.append(("Bulwark_Top_%s"%sign,[(x,sign*y,z) for x,y,z in upper],d["knots"]))
+        corner=d.get("corner_net")
+        aft=lower[0]
+        if corner:
+            arc=[row[-1] for row in corner]
+            shift=(0.,upper[0][1]-lower[0][1],p["bulwark_height_aft_m"])
+            top_arc=[tuple(v[j]+shift[j] for j in range(3)) for v in arc]
+            panels.append(dict(name="bulwark_corner_%s"%sign,grid=[[(a[0],sign*a[1],a[2]),(b[0],sign*b[1],b[2])] for a,b in zip(arc,top_arc)],
+                knots_u=[0.]*5+[1.]*5,order_u=6,order_v=2,side=sign,family="auxiliary",role="bulwark"))
+            curves.append(("Bulwark_CornerTop_%s"%sign,[(x,sign*y,z) for x,y,z in top_arc],[0.]*5+[1.]*5))
+            aft=arc[-1]
+        grow=upper[0][1]-lower[0][1];h=p["bulwark_height_aft_m"]
+        base=[r3_mix((aft[0],0.,aft[2]),aft,j/5.) for j in range(6)]
+        top=[(x,y+grow*j/5.,z+h) for j,(x,y,z) in enumerate(base)]
+        panels.append(dict(name="bulwark_transom_%s"%sign,grid=[[(a[0],sign*a[1],a[2]),(b[0],sign*b[1],b[2])] for a,b in zip(base,top)],
+            knots_u=[0.]*5+[1.]*5,order_u=6,order_v=2,side=sign,family="auxiliary",role="bulwark"))
+        curves.append(("Bulwark_TransomTop_%s"%sign,[(x,sign*y,z) for x,y,z in top],[0.]*5+[1.]*5))
+    return panels,curves
+
+def r5_preset(name):
+    q=r3_shape_defaults();mission=None
+    if name=="savitsky":
+        q.update(chine_beam_m=2.30,beta_deg=18.,strake_count=0,knuckle_count=1,beta_mid_deg=18.,run_ratio=.63,chine_max_ratio=.65,
+            chine_entry_xy_deg=35.,rake_deg=40.,forefoot_ratio=.90,forefoot_tangent_deg=20.,
+            chine_entry_xz_deg=6.,chine_stern_xz_deg=0.,
+            sheer_stern_height_ratio=1.1678374765182671/1.325,sheer_stern_factor=.967,
+            sheer_entry_xy_deg=35.,sheer_entry_xz_deg=.75,sheer_stern_xz_deg=.75,
+            transom_corner_radius_m=0.,transom_rake_deg=0.,chine_stern_factor=1.,bulwark_enabled=0)
+        mission=dict(mass_kg=4000.,lcg_m=3.5,kg_m=.8,thrust_height_m=.8,design_speed_kn=30.,speeds_kn=[30.,35.],
+                     rho_kg_m3=1025.,nu_m2_s=.00000119,gm_min_m=0.,freeboard_min_m=.1)
+    elif name!="g0":raise ValueError(u"Không có mẫu: %s"%name)
+    return r3_validate_shape(q),mission
+
+def r5_curvature(controls,breaks,t,plane):
+    point,first,second=r4_nurbs_jet(controls,breaks,t)
+    j=1 if plane=="XY" else 2
+    speed=math.hypot(first[0],first[j])
+    value=(first[0]*second[j]-first[j]*second[0])/speed**3 if speed>1e-12 else 0.
+    return point,first,value
+
+def r5_export_station_records(records,token):
+    names=[key for key,p in records[0].planing_feature_points] if records else []
+    header=["station","X_m"]+[name+"_"+axis+"_m" for name in names for axis in ["X","Y","Z"]]
+    rows=[header];u=float(PARAMS.units_per_meter);baseline=float(PARAMS.baseline_z)
+    for record in records:
+        row=[record.station_id,record.reference_x/u]
+        for name,point in record.planing_feature_points:
+            row.extend([point.X/u,point.Y/u,(point.Z-baseline)/u] if point is not None else ["","",""])
+        rows.append(row)
+    path=make_duplicate_safe_path(os.path.join(get_data_output_directory(),"Model112_Planing_R5_offsets_"+token+".csv"))
+    p112_write_csv(path,rows);return path
+
+def r5_add_bulwark(params,data,transform,register_linesplan_sources):
+    if not params.planing_r5_bulwark_enabled:return [],[]
+    nets,curves=r5_bulwark_geometry(data);ids=[];line_ids=[]
+    u,baseline=float(params.units_per_meter),float(params.baseline_z)
+    sides=[1] if params.create_half_model else [1,-1]
+    # Registering line features is also enabled for ordinary final generation.
+    # Aux objects stay out of hull_breps; temporary source generation deletes them.
+    if params.create_hull_surfaces:
+        for panel in nets:
+            if panel["side"] not in sides:continue
+            brep=rg.Brep.CreateFromSurface(r3_surface(panel,u,baseline))
+            if transform is not None:brep.Transform(transform)
+            attr=get_layer_attributes(u"mặt tàu::Mạn giả")
+            attr.SetUserString("MODEL112_HULL_TYPE","planing");attr.SetUserString("MODEL112_ROLE","bulwark")
+            attr.SetUserString("MODEL112_VERSION",R3_VERSION)
+            oid=sc.doc.Objects.AddBrep(brep,attr)
+            if oid is not None:ids.append(oid)
+    if params.show_longitudinal_curves or register_linesplan_sources:
+        for name,cps,knots,weights in curves:
+            if params.create_half_model and name.endswith("-1"):continue
+            curve=r3_curve(cps,knots,u,baseline,weights)
+            if transform is not None:curve.Transform(transform)
+            oid=add_curve_on_layer(curve,LAYER_HULL_LINES_ROOT+u"::Bulwark")
+            if oid is not None:ids.append(oid);line_ids.append(oid)
+    try:
+        for layer in [u"mặt tàu::Mạn giả",LAYER_HULL_LINES_ROOT+u"::Bulwark"]:
+            if rs.IsLayer(layer):rs.LayerVisible(layer,bool(getattr(params,"planing_r5_show_bulwark",True)))
+    except Exception:pass
+    return ids,line_ids
+
+def r5_build_bulwark_options(self,layout):
+    self.r5_bulwark_check=forms.CheckBox(Text=u"Tạo mạn giả trên sheer chính")
+    self.r5_bulwark_check.Checked=bool(getattr(self.params,"planing_r5_bulwark_enabled",True))
+    self.r5_bulwark_check.CheckedChanged+=self.r5_bulwark_changed
+    self.r5_show_bulwark_check=forms.CheckBox(Text=u"Hiển thị mạn giả (không đổi tính toán)")
+    self.r5_show_bulwark_check.Checked=bool(getattr(self.params,"planing_r5_show_bulwark",True))
+    self.r5_show_bulwark_check.CheckedChanged+=self.r5_bulwark_visibility
+    layout.AddRow(self.r5_bulwark_check);layout.AddRow(self.r5_show_bulwark_check)
+
+def r5_build_qa(self,layout):
+    row=forms.DynamicLayout();row.Spacing=drawing.Size(6,0);buttons=[]
+    for text,handler in [(u"Đo / QA đường",self.r4_check_lines),(u"Hiện curvature comb",self.r5_draw_comb),
+                         (u"Xóa comb",self.r5_clear_comb),(u"Kiểm tra kín vỏ",self.r5_check_closed)]:
+        button=forms.Button(Text=text);button.Click+=handler;buttons.append(button)
+    row.AddRow(*buttons);layout.AddRow(row)
+    self.r5_qa_text=forms.TextArea();self.r5_qa_text.ReadOnly=True;self.r5_qa_text.Height=200
+    self.r5_qa_text.Text=u"Chưa kiểm tra cấu hình hiện tại. QA đường và kiểm tra kín vỏ là hai bước riêng."
+    model112_set_table_font(self.r5_qa_text);layout.AddRow(self.r5_qa_text)
+
+def r5_select_strake(self,sender=None,event=None):
+    if self.updating_controls:return
+    self.params.planing_r5_active_strake=int(self.r5_active_strake_drop.SelectedIndex)+1
+    self.r3_rebuild_parameters()
+
+def r5_bulwark_changed(self,sender=None,event=None):
+    if self.updating_controls:return
+    self.params.planing_r5_bulwark_enabled=bool(self.r5_bulwark_check.Checked)
+    self.r4_after_change("planing_r5_bulwark_enabled");self.schedule_live_preview()
+
+def r5_build_footer(self):
+    layout=forms.DynamicLayout();layout.Spacing=drawing.Size(6,0)
+    preview=forms.Button(Text=u"Xem trước");preview.Click+=self.on_preview
+    self.r5_lines_button=forms.Button(Text=u"1. Dựng đường");self.r5_lines_button.Click+=self.r4_create_lines
+    self.r5_generate_button=forms.Button(Text=u"2. Dựng vỏ" if r3_is_planing(self.params) else u"Tạo vỏ tàu")
+    self.r5_generate_button.Click+=self.r5_generate_action
+    clear=forms.Button(Text=u"Xóa preview");clear.Click+=self.on_clear_preview
+    self.r5_reset_button=forms.Button(Text=u"Đặt lại mẫu" if r3_is_planing(self.params) else u"Đặt lại tham số")
+    self.r5_reset_button.Click+=self.on_reset
+    self.r5_lines_button.Visible=r3_is_planing(self.params)
+    layout.AddRow(self.live_preview_check,preview,self.r5_lines_button,self.r5_generate_button,clear,self.r5_reset_button,None)
+    return layout
+
+def r5_generate_action(self,sender=None,event=None):
+    if r3_is_planing(self.params):self.r4_create_surfaces(sender,event)
+    else:self.on_generate_final(sender,event)
+
+def r5_bulwark_visibility(self,sender=None,event=None):
+    if self.updating_controls:return
+    self.params.planing_r5_show_bulwark=bool(self.r5_show_bulwark_check.Checked)
+    try:
+        for layer in [u"mặt tàu::Mạn giả",LAYER_HULL_LINES_ROOT+u"::Bulwark"]:
+            if rs.IsLayer(layer):rs.LayerVisible(layer,self.params.planing_r5_show_bulwark)
+        sc.doc.Views.Redraw()
+    except Exception as error:Rhino.RhinoApp.WriteLine("MODEL112 bulwark visibility: %s"%TEXT_TYPE(error))
+
+def r5_apply_shape(self,q,mission_fields=None):
+    self.preview_timer.Stop();clear_sticky_objects(PREVIEW_STICKY_KEY);self.restore_preview_background();self.r5_clear_comb()
+    self.params=r3_params_from_shape(q,self.params);self.r3_rebuild_parameters();self.r3_clear_reports()
+    self.r3_res_rows,self.r3_res_choices=[],[];self.r3_res_case.DataStore=[]
+    self.r3_res_report.Text=u"Bộ tham số mới chưa tính sức cản."
+    if mission_fields is not None:
+        for key,field in self.r3_mission_fields.items():
+            if key in mission_fields:field.Text=TEXT_TYPE(mission_fields[key])
+    self.update_survey_base_summary();self.update_hydro_base_summary();self.update_linesplan_base_summary();self.r4_check_lines();self.schedule_live_preview()
+    if hasattr(self,"r6_table_host"):self.r6_render_table([])
+    if hasattr(self,"r6_sync_axes"):self.r6_sync_axes()
+
+def r5_apply_preset(self,sender=None,event=None):
+    try:
+        self.r3_check_resistance_type();name="savitsky" if int(self.r5_preset_drop.SelectedIndex)==1 else "g0"
+        q,mission=r5_preset(name)
+        fields=dict((key,"") for key in ["mass_kg","lcg_m","kg_m","thrust_height_m","design_speed_kn","speeds_kn"])
+        if mission:
+            fields.update(dict((key,u";".join(TEXT_TYPE(x) for x in v) if isinstance(v,list) else TEXT_TYPE(v)) for key,v in mission.items()))
+        self.r5_apply_shape(q,fields)
+        self.r4_line_label.Text=(u"Savitsky Reference: 4.000 kg, LCG 3,50 m, KG 0,80 m, 30/35 kn — dữ liệu quy ước để đối chiếu, còn chỉnh được."
+            if mission else u"G0 Design Seed: mốc đo tham khảo, gân và bo là thông số khởi tạo; chưa khớp toàn bộ G0, chưa có tải thật.")
+    except Exception as error:self.status_label.Text=u"Không áp dụng mẫu: %s"%TEXT_TYPE(error)
+
+def r5_load_trial_mission(self,sender=None,event=None):
+    try:
+        self.r3_check_resistance_type()
+        mission=r5_preset("savitsky")[1]
+        for key,value in mission.items():
+            if key in self.r3_mission_fields:
+                self.r3_mission_fields[key].Text=(u";".join(TEXT_TYPE(x) for x in value) if isinstance(value,list) else TEXT_TYPE(value))
+        self.r3_res_rows=[];self.r3_res_choices=[];self.r3_res_case.DataStore=[]
+        self.r3_res_report.Text=u"Đã nạp tải/tốc độ thử. Hình học hiện tại giữ nguyên. Nếu có gân/đáy warped, Savitsky cơ bản sẽ báo ngoài phạm vi."
+        self.r3_res_status.Text=u"Dữ liệu thử, còn sửa được; chưa có kết quả tính."
+    except Exception as error:self.r3_res_error(error)
+    if hasattr(self,"r6_table_host"):self.r6_render_table([])
+
+def r5_load_trial_hull(self,sender=None,event=None):
+    try:
+        self.r3_check_resistance_type();q,mission=r5_preset("savitsky")
+        fields=dict((key,u";".join(TEXT_TYPE(x) for x in value) if isinstance(value,list) else TEXT_TYPE(value)) for key,value in mission.items())
+        self.r5_apply_shape(q,fields)
+        self.r3_res_rows=[];self.r3_res_choices=[];self.r3_res_case.DataStore=[]
+        self.r3_res_report.Text=u"Đã nạp thân chuẩn 12,3 m, Bchine=2,30 m, beta=18°, không gân/bo/rocker; tải 4.000 kg, LCG 3,50 m, KG 0,80 m, 30;35 kn. Mode 1 đã cập nhật và vẫn sửa được."
+        self.r3_res_status.Text=u"Sẵn sàng: Chạy đối chiếu Savitsky hoặc Tính sức cản thân hiện tại."
+    except Exception as error:self.r3_res_error(error)
+    if hasattr(self,"r6_table_host"):self.r6_render_table([])
+
+def r5_trial_solver(self,sender=None,event=None):
+    try:
+        self.r3_check_resistance_type();q=r3_shape_from_params(self.params);mission=self.r3_read_mission(q)
+        rows=[p112_resistance(q,mission,v) for v in mission["speeds_kn"]]
+        lines=[u"ĐỐI CHIẾU SAVITSKY — dùng hình học và tải đang nhập",u"Chỉ giải cân bằng động và sức cản; chưa chạy thủy tĩnh/GM, chưa xếp hạng.",
+               u"Tải %.1f kg | LCG %.3f m từ transom | KG %.3f m"%(mission["mass_kg"],mission["lcg_m"],mission["kg_m"]),
+               u"kn | R (N) | PE (kW) | trim (độ) | trạng thái"]
+        for v,row in zip(mission["speeds_kn"],rows):
+            values=[u"%.2f"%v]
+            for key,digits in [("R_N",2),("PE_kW",3),("trim_deg",3)]:
+                value=row.get(key)
+                values.append((u"%.*f"%(digits,value)) if value is not None else u"—")
+            lines.append(u" | ".join(values+[row["status"]]))
+            if row.get("reason"):lines.append(u"  "+row["reason"])
+        lines.append(u"Mốc hồi quy của mẫu chuẩn chưa chỉnh: 30 kn ≈ 5802,03 N; 35 kn ≈ 6475,49 N. Đây là mốc kiểm tra mã, không phải kết quả thực nghiệm.")
+        self.r3_res_rows=[];self.r3_res_choices=[];self.r3_res_case.DataStore=[]
+        self.r3_res_report.Text=u"\n".join(lines)
+        self.r3_res_status.Text=u"Đã chạy đối chiếu công thức. Muốn kiểm tra toàn bộ thân: Tính sức cản thân hiện tại."
+    except Exception as error:self.r3_res_error(error)
+
+def r5_check_closed(self,sender=None,event=None):
+    try:
+        self.r3_check_resistance_type();q=r3_shape_from_params(self.params);g=p112_build_geometry(q,False,True,True,True)
+        if not g["closed"]:raise ValueError(u"Join chưa thành solid kín: %d cụm, %s naked edges."%(g["cluster_count"],TEXT_TYPE(g["naked_edges"])))
+        data=hydro_api_mass_data(g["solid"])
+        text=u"Native Rhino 7: solid kín; 0 naked edges; V kín đến sheer chính = %.6f m³. Chưa là thể tích chiếm nước tại T. Mạn giả không tham gia khối kín này."%data["volume"]
+        self.r5_qa_text.Text=text;self.status_label.Text=u"Kiểm tra kín vỏ native đạt."
+    except Exception as error:
+        self.r5_qa_text.Text=u"Kiểm tra kín vỏ chưa đạt: %s"%TEXT_TYPE(error);self.status_label.Text=u"Kín vỏ chưa đạt; xem QA."
+
+def r5_clear_comb(self,sender=None,event=None):
+    clear_sticky_objects("MODEL112_R5_CURVATURE_COMB")
+
+def r5_draw_comb(self,sender=None,event=None):
+    try:
+        self.r3_check_resistance_type();self.r5_clear_comb();d=r3_rail_data(r3_shape_from_params(self.params));ids=[]
+        u=float(self.params.units_per_meter);scale=d["shape"]["length_m"]**2*.025
+        for key,plane in [("KeelEdge","XZ"),("Chine_01_Lower","XY"),("Sheer","XY")]:
+            cps=dict(d["rails"])[key]
+            for i in range(1,100):
+                point,der,curv=r5_curvature(cps,d["breaks"],i/100.,plane)
+                if abs(curv)<1e-7:continue
+                j=1 if plane=="XY" else 2;length=math.hypot(der[0],der[j])
+                end=list(point);end[0]-=der[j]/length*curv*scale;end[j]+=der[0]/length*curv*scale
+                a=rg.Point3d(point[0]*u,point[1]*u,point[2]*u+self.params.baseline_z)
+                b=rg.Point3d(end[0]*u,end[1]*u,end[2]*u+self.params.baseline_z)
+                oid=add_curve_on_layer(rg.LineCurve(a,b),u"khung::QA::Curvature::"+key)
+                if oid is not None:ids.append(oid)
+        sc.sticky["MODEL112_R5_CURVATURE_COMB"]=ids;sc.doc.Views.Redraw();self.status_label.Text=u"Đã vẽ curvature comb của các đường chuẩn (XY/XZ)."
+    except Exception as error:self.status_label.Text=u"Không vẽ được comb: %s"%TEXT_TYPE(error)
+
+
+# FIX3 retains legacy functions only to preserve validated common constraints.
+r6_old_defaults=r3_shape_defaults
+r6_old_validate=r3_validate_shape
+r6_old_rail_data=r3_rail_data
+r6_old_params=r3_params_from_shape
+r6_old_preset=r5_preset
+r6_old_control_state=r3_apply_control_state
+r6_old_line_report=r4_line_report
+r6_old_scope=r3_physics_scope
+
+# -*- coding: utf-8 -*-
+# FIX3: hull chine shelves are separate from optional bottom lifting strakes.
+def r6_extra_defaults():
+    p=dict(band_count=2,chine_height_mode=1,lower_aft_height_m=.195182382925,
+        lower_mid_height_m=.330567223925,band_taper_ratio=.66,stern_fair_length_m=.45,
+        strake_to_bow=1,strake_profile_straightness=.35)
+    for i in range(1,5):
+        values=dict(width_m=.100 if i==1 else .010,slope_deg=5. if i==1 else 0.)
+        if i>1:
+            values.update(aft_height_m=[.723196,.91,1.045][i-2],mid_height_m=[.840666,.995,1.105][i-2],
+                bow_height_m=[.990723011,1.115,1.235][i-2],beam_ratio=[.923,.962,.981][i-2],
+                stern_factor=.95,max_ratio=.56,entry_xy_deg=[40.,42.,44.][i-2],entry_xz_deg=1.5)
+        p.update(("band%d_"%i+k,v) for k,v in values.items())
+    return p
+
+
+def r3_shape_defaults():
+    p=r6_old_defaults();p.update(r6_extra_defaults());p.update(strake_count=0,knuckle_count=4)
+    return p
+
+
+def r6_height_beta(p):
+    L,H,b=[p[k] for k in ["length_m","depth_m","chine_beam_m"]]
+    z0,zs=H*p["stern_height_ratio"],H*p["sheer_stern_height_ratio"]
+    rake=math.tan(math.radians(p["transom_rake_deg"]));x0=max(0.,-(zs-z0)*rake)
+    yc=.5*b*p["chine_stern_factor"]
+    p["beta_deg"]=math.degrees(math.atan2(p["lower_aft_height_m"]-z0,yc))
+    xc0=x0+(p["lower_aft_height_m"]-z0)*rake
+    kz=r5_keel_profile(x0,L*p["run_ratio"],L*p["forefoot_ratio"],z0,H*p["chine_join_height_ratio"],
+        math.tan(math.radians(p["bottom_rocker_deg"])),math.tan(math.radians(p["forefoot_tangent_deg"])))
+    cy=r4_width_curve(xc0,L*p["chine_max_ratio"],L*p["forefoot_ratio"],yc,.5*b,
+        p["chine_entry_xy_deg"],p["chine_fullness"])
+    x=L*p["beta_station_ratio"]
+    p["beta_mid_deg"]=math.degrees(math.atan2(p["lower_mid_height_m"]-r4_scalar_at(kz,x)[0],r4_scalar_at(cy,x)[0]))
+
+
+def r3_validate_shape(shape):
+    p=r3_shape_defaults();extra=set(shape)-set(p)
+    if extra:raise ValueError(u"Biến không thuộc FIX3: %s"%u", ".join(sorted(extra)))
+    p.update(shape)
+    for k,lo,hi in [("band_count",0,4),("strake_count",0,3),("chine_height_mode",0,1),("strake_to_bow",0,1)]:
+        p[k]=p112_number(p[k],k,lo,hi)
+        if int(p[k])!=p[k]:raise ValueError(u"%s cần là số nguyên."%k)
+        p[k]=int(p[k])
+    bounds=dict(lower_aft_height_m=(.005,10.),lower_mid_height_m=(.01,12.),band_taper_ratio=(.25,.9),
+        stern_fair_length_m=(.05,3.),strake_profile_straightness=(0.,1.))
+    for i in range(1,5):
+        bounds["band%d_width_m"%i]=(.001,.4);bounds["band%d_slope_deg"%i]=(-15.,20.)
+        if i>1:
+            for k,v in dict(aft_height_m=(.02,12.),mid_height_m=(.02,12.),bow_height_m=(.02,14.),
+                beam_ratio=(.3,.999),stern_factor=(.6,1.),max_ratio=(.25,.75),entry_xy_deg=(5.,75.),entry_xz_deg=(-5.,25.)).items():bounds["band%d_"%i+k]=v
+    for k,(a,b) in bounds.items():p[k]=p112_number(p[k],k,a,b)
+    if p["chine_height_mode"]:r6_height_beta(p)
+    count=p["strake_count"]
+    common=dict(p,strake_count=0)
+    p=r6_old_validate(common);p["strake_count"]=count
+    p["knuckle_count"]=(2*p["band_count"] if p["band_count"] else 1)+2*count
+    last=0.
+    for i in range(1,count+1):
+        pre="strake%d_"%i;pos=p[pre+"position_ratio"];w=p[pre+"width_m"]/(.5*p["chine_beam_m"])
+        if pos-w*.5<=last+.025 or pos+w*.5>=.97:raise ValueError(u"Gân nâng %d chồng nhau hoặc sát keel/chine."%i)
+        if p[pre+"height_m"]>.5*p[pre+"width_m"]:raise ValueError(u"Gân nâng %d quá cao so với rộng."%i)
+        end=p["forefoot_ratio"] if p["strake_to_bow"] else p[pre+"end_ratio"]
+        if end<=max(p[pre+"start_ratio"]+2*p[pre+"taper_ratio"],p["strake_bend_ratio"]+.04):raise ValueError(u"Gân nâng %d không đủ chiều dài thu mềm."%i)
+        if not p["strake_to_bow"] and end>=p["forefoot_ratio"]-.025:raise ValueError(u"Gân nâng kết thúc trước F, hoặc bật kéo tới mũi.")
+        last=pos+w*.5
+    return p
+
+
+def r6_stem_at_z(stem,z):
+    if not stem[0][2]-1e-9<=z<=stem[-1][2]+1e-9:raise ValueError(u"Cao độ đầu dải phải nằm trên đoạn stem F–đỉnh mũi.")
+    lo,hi=0.,1.
+    for unused in range(48):
+        m=(lo+hi)*.5
+        if r4_bezier(stem,m)[2]<z:lo=m
+        else:hi=m
+    return r4_bezier(stem,(lo+hi)*.5),(lo+hi)*.5
+
+
+def r6_sub_bezier(c,a,b):
+    def split(points,t):
+        rows=[list(points)]
+        while len(rows[-1])>1:rows.append([r3_mix(v,w,t) for v,w in zip(rows[-1],rows[-1][1:])])
+        return [row[0] for row in rows],[row[-1] for row in reversed(rows)]
+    if abs(a-b)<1e-12:return [r4_bezier(c,a)]*len(c)
+    left=split(c,b)[0]
+    return split(left,a/b)[1] if a>1e-12 else left
+
+
+def r3_rail_data(shape):
+    p=r3_validate_shape(shape);L,H=p["length_m"],p["depth_m"];R=p["transom_corner_radius_m"]
+    raw=r6_old_rail_data(dict(p,strake_count=0,transom_corner_radius_m=0.))
+    old=dict(raw["rails"]);x0=raw["transom_x0"];z0=H*p["stern_height_ratio"];rake=math.tan(math.radians(p["transom_rake_deg"]))
+    stem=raw["stem_controls"];F=raw["stem_start"];knots=raw["knots"]
+    def raw_at(c,x):
+        t=(x-c[0][0])/(c[-1][0]-c[0][0])
+        if t<0.:
+            v,f,s=r4_nurbs_jet(c,raw["breaks"],0.);dt=t
+            return tuple(v[j]+f[j]*dt+.5*s[j]*dt*dt for j in range(3))
+        return r3_bspline_value(c,knots,max(0.,min(1.,t)))
+    definitions=[];pairs=set();feature_ranges={};stem_parameters={"KeelEdge":0.,"Chine_01_Lower":0.,"Sheer":1.}
+    definitions.append(("KeelEdge",old["KeelEdge"][0][0],F[0],lambda x:raw_at(old["KeelEdge"],x),0.))
+    # Optional hydrodynamic strakes lie on the primary bottom. They are not side bands.
+    cy=old["Chine_01_Lower"];ky=old["KeelEdge"]
+    def bottom_at(x,y):
+        k,c=raw_at(ky,x),raw_at(cy,x);w=c[1]
+        if w<1e-10:return (x,0.,k[2])
+        if not -1e-7<=y<=w+1e-7:raise ValueError(u"Gân nâng vượt khỏi đáy tại X=%.3f."%x)
+        row=r4_section_row((x,0.,k[2]),(x,w,c[2]),p,True);lo,hi=0.,1.
+        for unused in range(30):
+            m=(lo+hi)*.5
+            if r4_bezier(row,m)[1]<y:lo=m
+            else:hi=m
+        return r4_bezier(row,(lo+hi)*.5)
+    for i in range(1,p["strake_count"]+1):
+        pre="strake%d_"%i;pos=p[pre+"position_ratio"]
+        def at(x,outer,i=i,pre=pre,pos=pos):
+            width=max(0.,raw_at(cy,x)[1]);bend=L*p["strake_bend_ratio"]
+            end=F[0] if p["strake_to_bow"] else L*p[pre+"end_ratio"]
+            blend=r5_smooth((x-bend)/max(.01,end-bend));ratio=pos+blend*p[pre+"sweep_ratio"]
+            center=(1.-blend)*pos*.5*p["chine_beam_m"]+blend*ratio*width
+            w=p[pre+"width_m"]*((1.-blend)+blend*width/max(1e-8,raw_at(cy,bend)[1]))
+            w=min(w,.30*width)
+            if width>1e-9:
+                lower=.5*w+.015*width;upper=width-.5*w-.015*width
+                center=max(lower,min(upper,center))
+                straight=bottom_at(x,center)[2]
+                a0=bottom_at(cy[0][0],pos*.5*p["chine_beam_m"])[2]
+                zt=a0+(F[2]-a0)*max(0.,min(1.,x/F[0]))
+                k,c=raw_at(ky,x),raw_at(cy,x)
+                target=width*(zt-k[2])/max(1e-8,c[2]-k[2])
+                # Smooth bounded relocation reduces profile curvature while staying on bottom.
+                mid=(lower+upper)*.5;span=max(1e-8,(upper-lower)*.5)
+                target=mid+span*math.tanh((target-mid)/span)
+                center+=(target-center)*p["strake_profile_straightness"]*blend
+            inner=bottom_at(x,max(0.,center-.5*w));v=bottom_at(x,max(0.,center+(.5 if outer else -.5)*w))
+            if outer:
+                f=x/L;a=p[pre+"start_ratio"];tw=p[pre+"taper_ratio"]
+                fade=(1. if a==0. else r5_smooth((f-a)/tw))*r5_smooth((end/L-f)/tw)
+                v=(x,v[1],v[2]+fade*(inner[2]-p[pre+"height_m"]+w*math.tan(math.radians(p[pre+"shelf_deg"]))-v[2]))
+            if x>=F[0]-1e-10:return F
+            return v
+        for outer in [False,True]:
+            xa=x0
+            for unused in range(40):xa=x0+(at(xa,outer)[2]-z0)*rake
+            name="Chine_Strake_%02d_%s"%(i,"Outer" if outer else "Inner")
+            fn=lambda x,outer=outer,at=at:at(x,outer)
+            radius=R*min(.95,max(.02,fn(xa)[1]/max(1e-8,cy[0][1])))
+            definitions.append((name,xa,F[0],fn,radius));stem_parameters[name]=0.
+            if not p["strake_to_bow"]:feature_ranges[name]=(max(xa+radius,L*p[pre+"start_ratio"]),L*p[pre+"end_ratio"])
+            elif p[pre+"start_ratio"]>0.:feature_ranges[name]=(max(xa+radius,L*p[pre+"start_ratio"]),F[0])
+        pairs.add(("Chine_Strake_%02d_Inner"%i,"Chine_Strake_%02d_Outer"%i))
+    definitions.append(("Chine_01_Lower",cy[0][0],F[0],lambda x:raw_at(cy,x),R))
+    main=len(definitions)-1
+    def add_band(number,inner_name,xa,xe,fn,end_t):
+        pre="band%d_"%number
+        def outer(x):
+            a=fn(x);fade=1.-r5_smooth((x-L*p["band_taper_ratio"])/max(.01,xe-L*p["band_taper_ratio"]))
+            w=p[pre+"width_m"]*fade
+            return (x,a[1]+w,a[2]-w*math.tan(math.radians(p[pre+"slope_deg"])))
+        name="Chine_Band_%02d_Outer"%number
+        outer_xa=xa
+        for unused in range(40):outer_xa=x0+(outer(outer_xa)[2]-z0)*rake
+        if abs(outer_xa-x0-(outer(outer_xa)[2]-z0)*rake)>1e-8:raise ValueError(u"Mép ngoài dải không cắt đúng transom.")
+        definitions.append((name,outer_xa,xe,outer,R));stem_parameters[name]=end_t
+        pairs.add((inner_name,name))
+    if p["band_count"]:add_band(1,"Chine_01_Lower",cy[0][0],F[0],lambda x:raw_at(cy,x),0.)
+    previous_z=F[2]
+    for i in range(2,p["band_count"]+1):
+        pre="band%d_"%i;za,zm,ze=[p[pre+k] for k in ["aft_height_m","mid_height_m","bow_height_m"]]
+        if not previous_z<ze<H or not z0<za<H*p["sheer_stern_height_ratio"]:raise ValueError(u"Cao dải %d phải nằm giữa dải dưới và sheer."%i)
+        point,et=r6_stem_at_z(stem,ze);xe=point[0];xa=x0+(za-z0)*rake;xm=L*p[pre+"max_ratio"]
+        ym=.5*p["beam_m"]*p[pre+"beam_ratio"];ya=ym*p[pre+"stern_factor"]
+        yy=r4_width_curve(xa,xm,xe,ya,ym,p[pre+"entry_xy_deg"],p["chine_fullness"])
+        dz=(ze-za)/(xe-xa)
+        zz=r4_scalar([(xa,za,(zm-za)/(xm-xa),0.),(xm,zm,dz,0.),(xe,ze,math.tan(math.radians(p[pre+"entry_xz_deg"])),0.)])
+        fn=lambda x,yy=yy,zz=zz:(x,r4_scalar_at(yy,x)[0],r4_scalar_at(zz,x)[0])
+        name="Chine_Band_%02d_Inner"%i;definitions.append((name,xa,xe,fn,R));stem_parameters[name]=et
+        add_band(i,name,xa,xe,fn,et);previous_z=ze
+    sh=old["Sheer"];definitions.append(("Sheer",sh[0][0],L,lambda x:raw_at(sh,x),R))
+    # Re-sample all rails on shared quintic knots. Each rear fair segment begins
+    # exactly parallel to X, so every circular corner joins the body tangentially.
+    breaks=[i/24. for i in range(25)]+list(raw["breaks"])+[.65]
+    for name,xa,xe,fn,radius in definitions:
+        start=xa+radius;fair=min(p["stern_fair_length_m"],.12*(xe-start))
+        breaks.append(fair/(xe-start))
+        for x in [L*p["band_taper_ratio"],L*p["beta_station_ratio"],L*p["chine_max_ratio"],L*p["sheer_max_ratio"],L*p["strake_bend_ratio"]]:
+            t=(x-start)/(xe-start)
+            if 0.<t<1.:breaks.append(t)
+    clean=[]
+    for t in sorted(breaks):
+        if not clean or t-clean[-1]>1e-6:clean.append(t)
+    breaks=clean;rails=[];radii={};raw_functions={}
+    for name,xa,xe,fn,radius in definitions:
+        start=xa+radius;fair=min(p["stern_fair_length_m"],.12*(xe-start))
+        h=r4_hermite((xa,),(start+fair,),(0.,),(1.,),(0.,),(0.,),fair)
+        def sampled(t,start=start,xe=xe,fn=fn,h=h,fair=fair):
+            x=start+(xe-start)*t
+            if R>0. and x<start+fair:
+                u=(x-start)/fair;v=r4_bezier(h,u)[0]
+            else:v=x
+            a=fn(v);return (x,a[1],a[2])
+        if R==0. and name in old:
+            original=old[name]
+            cps=r4_curve_from_function(breaks,lambda t,original=original:r4_nurbs_jet(original,raw["breaks"],t))
+        else:cps=r5_sample_curve(breaks,sampled)
+        cps[0]=sampled(0.);cps[-1]=sampled(1.)
+        if R>0.:
+            # Remove finite-difference noise in the exact aft tangent and curvature.
+            for j in [1,2]:cps[j]=(cps[j][0],cps[0][1],cps[0][2])
+        if any(cps[j+1][0]<cps[j][0]-1e-8 for j in range(len(cps)-1)):raise ValueError(u"%s quay ngược X."%name)
+        rails.append((name,cps));radii[name]=radius;raw_functions[name]=(xa,xe,fn)
+    # Reject crossed rails before attempting NURBS/solid generation.
+    for f in [.08,.15,.25,.35,.45,.55,.65,.75,.85,.92,.96]:
+        x=L*f;last_y=-1.;last_z=z0-1.
+        for name,xa,xe,fn,radius in definitions:
+            if x<xa+radius or x>xe:continue
+            a=fn(x)
+            if a[1]<last_y-1e-6:raise ValueError(u"Các đường gãy đảo thứ tự tại X/L=%.2f (%s)."%(f,name))
+            if name.startswith("Chine_Band") and name.endswith("Inner") and a[2]<last_z-1e-7:raise ValueError(u"Dải chine bị đảo cao độ tại X/L=%.2f."%f)
+            last_y,last_z=a[1],a[2]
+    data=dict(raw,shape=p,knots=r4_knots(breaks),breaks=breaks,rails=rails,master_body=rails[0][1],
+        main_chine_index=main,feature_ranges=feature_ranges,band_pairs=pairs,rail_radii=radii,
+        stem_parameters=stem_parameters,raw_functions=raw_functions)
+    data["feature_rails"]=[]
+    for name,cps in rails[1:]:
+        clipped,kk=r5_clip_rail(data,cps,*feature_ranges[name]) if name in feature_ranges else (cps,data["knots"])
+        data["feature_rails"].append((name,clipped,kk))
+    return data
+
+
+def r6_corner(net,radii):
+    start=net[0];r0,r1=radii
+    rr=[r0+(r1-r0)*j/float(len(start)-1) for j in range(len(start))]
+    return [list(start),[(x-r,y,z) for (x,y,z),r in zip(start,rr)],[(x-r,y-r,z) for (x,y,z),r in zip(start,rr)]]
+
+
+def r3_panel_grids(shape,half=False,deck=True,transom=True):
+    d=r3_rail_data(shape);p=d["shape"];rails=d["rails"];br=d["breaks"];R=p["transom_corner_radius_m"]
+    panels=[];body=[];corners=[];outlines=[];rake=math.tan(math.radians(p["transom_rake_deg"]));z0=p["depth_m"]*p["stern_height_ratio"]
+    def add(name,net,family,side,ku=None,ou=6,w_u=None,w_v=None,role=None):
+        panel=dict(name=name,grid=[[(x,side*y,z) for x,y,z in row] for row in net],family=family,side=side,
+            knots_u=d["knots"] if ku is None else ku,order_u=ou,order_v=len(net[0]),role=role or family)
+        if w_u:panel["weights_u"]=w_u
+        if w_v:panel["weights_v"]=w_v
+        panels.append(panel);return panel
+    for i in range(len(rails)-1):
+        an,a=rails[i];bn,b=rails[i+1];shelf=(an,bn) in d["band_pairs"];bottom=i<d["main_chine_index"]
+        end=r6_sub_bezier(d["stem_controls"],d["stem_parameters"].get(an,0.),d["stem_parameters"].get(bn,0.))
+        r0,r1=d["rail_radii"][an],d["rail_radii"][bn]
+        def row(t,a=a,b=b,shelf=shelf,bottom=bottom,end=end,r0=r0,r1=r1):
+            va,vb=r4_nurbs_jet(a,br,t)[0],r4_nurbs_jet(b,br,t)[0]
+            base=[r3_mix(va,vb,j/5.) for j in range(6)] if shelf else r4_section_row(va,vb,p,bottom)
+            fade=1.-r5_smooth(t/max(.001,p["stern_fair_length_m"]/p["length_m"]))
+            for j in range(6):
+                sx,sy,sz=([r3_mix(a[0],b[0],j/5.) for j in range(6)] if shelf else r4_section_row(a[0],b[0],p,bottom))[j]
+                wanted=d["transom_x0"]+(sz-z0)*rake+r0+(r1-r0)*j/5.
+                x,y,z=base[j];base[j]=(x+fade*(wanted-sx),y,z)
+            blend=r5_smooth((t-.65)/.35)
+            line=[r3_mix(a[-1],b[-1],j/5.) for j in range(6)]
+            return [tuple(v[k]+blend*(end[j][k]-line[j][k]) for k in range(3)) for j,v in enumerate(base)]
+        net=r5_loft_net(d,a,b,row);net[-1]=list(end)
+        corner=r6_corner(net,(r0,r1)) if R>0. else None
+        body.append(("hull_band_%02d"%i,net,"shelf" if shelf else "bottom" if bottom else "side"))
+        corners.append(corner);outlines.append(list(corner[-1] if corner else net[0]))
+    sheer=rails[-1][1]
+    def delta(t):return R*(1.-r5_smooth(t))
+    inner=r5_sample_curve(br,lambda t:tuple(v-o for v,o in zip(r4_nurbs_jet(sheer,br,t)[0],(delta(t),delta(t),0.))))
+    center=[(x,0.,z) for x,y,z in inner]
+    deck_nets=[]
+    if deck:
+        deck_nets.append(("deck_inner",[[r3_mix(a,b,j/5.) for j in range(6)] for a,b in zip(center,inner)],None))
+        if R>0.:
+            mid=r5_sample_curve(br,lambda t:tuple(v-o for v,o in zip(r4_nurbs_jet(sheer,br,t)[0],(delta(t),0.,0.))))
+            deck_nets.append(("deck_outer",[[a,b,c] for a,b,c in zip(inner,mid,sheer)],[1.,math.sqrt(.5),1.]))
+    for side in ([1] if half else [1,-1]):
+        for i,(name,net,role) in enumerate(body):
+            add(name+("_STB" if side>0 else "_PORT"),net,"hull",side,role=role)
+            if corners[i]:add("aft_corner_%02d_%s"%(i,side),corners[i],"hull",side,[0.,0.,1.,1.],3,[1.,math.sqrt(.5),1.],role="corner")
+        for name,net,w in deck_nets:add(name+"_%s"%side,net,"deck",side,w_v=w)
+    if transom:
+        boundary=[[(x,y,z) for x,y,z in row] for row in outlines]
+        last=outlines[-1][-1]
+        if half:
+            c=(last[0],0.,last[2]);k=outlines[0][0]
+            boundary.extend([[r3_mix(last,c,j/5.) for j in range(6)],[r3_mix(c,k,j/5.) for j in range(6)]])
+        else:
+            other=(last[0],-last[1],last[2]);boundary.append([r3_mix(last,other,j/5.) for j in range(6)])
+            boundary.extend([[(x,-y,z) for x,y,z in reversed(row)] for row in reversed(outlines)])
+        panels.append(dict(name="transom_planar",kind="planar_cap",family="transom",side=1,boundary=boundary,
+            plane_origin=(d["transom_x0"],0.,z0),plane_normal=(1.,0.,-rake),role="transom"))
+    d["transom_boundary"]=outlines;d["corner_nets"]=corners;d["corner_net"]=corners[-1]
+    return d,panels
+
+
+def r3_curve(controls,knots,units=1.,baseline=0.,weights=None):
+    order=len(knots)-len(controls)+2;weights=weights or [1.]*len(controls)
+    c=rg.NurbsCurve(3,any(abs(w-1.)>1e-12 for w in weights),order,len(controls))
+    for i,(x,y,z) in enumerate(controls):
+        point=rg.Point3d(x*units,y*units,z*units+baseline);w=weights[i]
+        if hasattr(c.Points,"SetPoint"):c.Points.SetPoint(i,point,w)
+        else:c.Points[i]=rg.Point4d(point.X*w,point.Y*w,point.Z*w,w)
+    for i,v in enumerate(knots):c.Knots[i]=v
+    if not c.IsValid:raise ValueError(u"Đường NURBS FIX3 không hợp lệ.")
+    return c
+
+
+def r3_surface(panel,units=1.,baseline=0.):
+    grid=panel["grid"];wu=panel.get("weights_u",[1.]*len(grid));wv=panel.get("weights_v",[1.]*len(grid[0]))
+    rational=any(abs(w-1.)>1e-12 for w in wu+wv)
+    s=rg.NurbsSurface.Create(3,rational,panel["order_u"],panel["order_v"],len(grid),len(grid[0]))
+    for i,row in enumerate(grid):
+        for j,(x,y,z) in enumerate(row):
+            point=rg.Point3d(x*units,y*units,z*units+baseline);w=wu[i]*wv[j]
+            if hasattr(s.Points,"SetPoint"):s.Points.SetPoint(i,j,point,w)
+            else:s.Points[i,j]=rg.Point4d(point.X*w,point.Y*w,point.Z*w,w)
+    for i,v in enumerate(panel["knots_u"]):s.KnotsU[i]=v
+    for i in range(s.KnotsV.Count):s.KnotsV[i]=0. if i<panel["order_v"]-1 else 1.
+    if not s.IsValid:raise ValueError(u"Panel %s không hợp lệ."%panel["name"])
+    return s
+
+
+def r6_cap_curve(panel,units=1.,baseline=0.):
+    loop=rg.PolyCurve()
+    for row in panel["boundary"]:
+        if not loop.Append(r3_curve(row,[0.]*(len(row)-1)+[1.]*(len(row)-1),units,baseline)):raise ValueError(u"Không nối được biên transom.")
+    if not loop.IsValid or not loop.IsClosed:raise ValueError(u"Biên transom không kín.")
+    return loop
+
+
+def r6_panel_brep(panel,units=1.,baseline=0.):
+    if panel.get("kind")!="planar_cap":return rg.Brep.CreateFromSurface(r3_surface(panel,units,baseline))
+    breps=list(rg.Brep.CreatePlanarBreps(r6_cap_curve(panel,units,baseline),.0001*units) or [])
+    if len(breps)!=1 or not breps[0].IsValid:raise ValueError(u"Transom phải tạo đúng một mặt phẳng kín; không thay bằng quạt mặt.")
+    return breps[0]
+
+
+def r5_bulwark_geometry(d):
+    p=d["shape"]
+    if not p["bulwark_enabled"] or max(p["bulwark_height_aft_m"],p["bulwark_height_bow_m"])<=1e-10:return [],[]
+    lower=d["rails"][-1][1];br=d["breaks"];R=p["transom_corner_radius_m"]
+    def top(t):
+        x,y,z=r4_nurbs_jet(lower,br,t)[0];h=p["bulwark_height_aft_m"]+(p["bulwark_height_bow_m"]-p["bulwark_height_aft_m"])*r5_smooth(t)
+        return x,y+h*math.tan(math.radians(p["bulwark_lean_deg"]))*(1.-r5_smooth(t)),z+h
+    upper=r5_sample_curve(br,top);panels=[];curves=[]
+    for sign in [1,-1]:
+        net=[[a,b] for a,b in zip(lower,upper)]
+        panels.append(dict(name="bulwark_side_%s"%sign,grid=[[(x,sign*y,z) for x,y,z in row] for row in net],
+            knots_u=d["knots"],order_u=6,order_v=2,side=sign,family="auxiliary",role="bulwark"))
+        curves.append(("Bulwark_Top_%s"%sign,[(x,sign*y,z) for x,y,z in upper],d["knots"],None))
+        a,b=lower[0],upper[0]
+        if R>0.:
+            corner=r6_corner(net,(R,R));weights=[1.,math.sqrt(.5),1.]
+            panels.append(dict(name="bulwark_corner_%s"%sign,grid=[[(x,sign*y,z) for x,y,z in row] for row in corner],
+                knots_u=[0.,0.,1.,1.],order_u=3,order_v=2,weights_u=weights,side=sign,family="auxiliary",role="bulwark"))
+            curves.append(("Bulwark_CornerTop_%s"%sign,[(row[-1][0],sign*row[-1][1],row[-1][2]) for row in corner],[0.,0.,1.,1.],weights))
+            a,b=corner[-1]
+        base=[r3_mix((a[0],0.,a[2]),a,j/5.) for j in range(6)];high=[r3_mix((b[0],0.,b[2]),b,j/5.) for j in range(6)]
+        panels.append(dict(name="bulwark_transom_%s"%sign,grid=[[(x,sign*y,z) for x,y,z in row] for row in zip(base,high)],
+            knots_u=[0.]*5+[1.]*5,order_u=6,order_v=2,side=sign,family="auxiliary",role="bulwark"))
+        curves.append(("Bulwark_TransomTop_%s"%sign,[(x,sign*y,z) for x,y,z in high],[0.]*5+[1.]*5,None))
+    return panels,curves
+
+
+def r3_physics_scope(shape):
+    p=r3_validate_shape(shape);reasons=r6_old_scope(p)
+    if p["band_count"]:reasons.insert(0,u"có dải chine kép trên vỏ; Savitsky cơ bản chưa hiệu chỉnh tác động của dải")
+    return reasons
+
+
+# -*- coding: utf-8 -*-
+def r6_fields(old):
+    result=[]
+    for f in old:
+        f=list(f);k=f[0]
+        if k.startswith("strake"):f[7]="Lifting"
+        if k=="strake_count":f[2]=u"Số gân NÂNG mỗi mạn (tùy chọn)";f[9]=u"Không phải dải chine kép của vỏ. 0 để bỏ gân nâng."
+        if k=="transom_corner_radius_m":f[2]=u"Bán kính bo đuôi R trong XY";f[9]=u"Cung tròn NURBS hữu tỷ 90°, tiếp tuyến với thân và mặt đuôi. R=0 cho mẫu Savitsky đối chiếu."
+        if k in ("chine_stern_xz_deg","sheer_stern_xz_deg"):f[2]=f[2].replace(u"đuôi XZ",u"sau đoạn bo XZ")
+        if k=="strake1_end_ratio" or k=="strake2_end_ratio" or k=="strake3_end_ratio":f[9]=u"Chỉ dùng khi bỏ chọn kéo gân tới mũi."
+        result.append(tuple(f))
+    fields=[("band_count",u"Số dải chine KÉP mỗi mạn",0.,4.,1.,u"dải","Bands",0,u"Dải dưới và dải trên là hai cặp đường; độc lập với gân nâng."),
+        ("lower_aft_height_m",u"Cao mép trong dải dưới ở đuôi",.005,10.,.005,u"m","Bands",4,u"Cao độ theo baseline. Chế độ khóa cao độ sẽ tính lại beta_T."),
+        ("lower_mid_height_m",u"Cao mép trong tại trạm beta_M",.01,12.,.005,u"m","Bands",4,u"Cao độ tại x_beta; khóa cao độ sẽ tính lại beta_M."),
+        ("band_taper_ratio",u"Dải bắt đầu thu rộng x/L",.25,.9,.01,u"L","Bands",3,u"Trước trạm này giữ đúng rộng theo Y; sau đó thu C2 về keel–stem."),
+        ("stern_fair_length_m",u"Chiều dài làm êm sau cung bo",.05,3.,.025,u"m","Stern",3,u"Đoạn chuyển tiếp từ tiếp tuyến X của bo sang góc đường dọc; không làm lệch cung tròn."),
+        ("strake_profile_straightness",u"Giảm độ cong hình cạnh gân nâng",0.,1.,.05,u"tỷ lệ","Lifting",2,u"Điều chỉnh vị trí trên đáy để hình cạnh thẳng hơn; vẫn bị giới hạn trong mặt đáy.")]
+    for i in range(1,5):
+        pre="band%d_"%i
+        fields.extend([(pre+"width_m",u"Khoảng cách hai mép theo Y",.001,.4,.001,u"m","Bands",3,u"Đo cùng mặt cắt X; dưới 0,100 m, trên 0,010 m theo yêu cầu."),
+            (pre+"slope_deg",u"Dốc dải xuống phía ngoài",-15.,20.,.5,u"độ","Bands",2,u"Dương: mép trong cao hơn mép ngoài; chênh Z = rộng × tan(góc).")])
+        if i>1:
+            for key,label,lo,hi,step,unit,dec in [
+                ("aft_height_m",u"Cao mép trong ở đuôi",.02,12.,.005,u"m",4),
+                ("mid_height_m",u"Cao mép trong tại trạm rộng nhất",.02,12.,.005,u"m",4),
+                ("bow_height_m",u"Cao điểm gặp keel–stem ở mũi",.02,14.,.005,u"m",4),
+                ("beam_ratio",u"Rộng nhất mép trong / B_S",.3,.999,.005,u"B_S",3),
+                ("stern_factor",u"Rộng đuôi / rộng nhất của dải",.6,1.,.005,u"tỷ lệ",3),
+                ("max_ratio",u"Trạm rộng nhất x/L",.25,.75,.005,u"L",3),
+                ("entry_xy_deg",u"Góc vào mũi XY",5.,75.,.5,u"độ",2),
+                ("entry_xz_deg",u"Góc nâng mũi XZ",-5.,25.,.25,u"độ",2)]:
+                fields.append((pre+key,label,lo,hi,step,unit,"Bands",dec,u"Tham số riêng của dải đang chọn; QA chặn giao nhau hoặc đảo cao độ."))
+    for key,label,lo,hi,step,unit,group,dec,tip in fields:
+        result.append((key,"planing_r6_"+key,label,lo,hi,step,unit,group,dec,tip))
+    return result
+
+
+R4_FIELDS=r6_fields(R4_FIELDS)
+R4_GROUPS=[("Dimensions",u"Kích thước"),("Research",u"Keel–mũi"),("Chine and Sheer",u"Đáy chính"),
+    ("Bands",u"Dải chine vỏ"),("Lifting",u"Gân nâng tùy chọn"),("Advanced",u"Sheer–mạn giả"),("Stern",u"Đuôi"),("Method",u"Tiết diện–QA")]
+R3_GUIDANCE.update({"Bands":u"Hai mép của mỗi dải là đường hình chính của vỏ. Dải dưới mặc định rộng 100 mm, dốc xuống phía ngoài 5°. Dải trên rộng 10 mm, hai mép cùng Z. Đo tại cùng X. Rộng thu mềm về 0 ở điểm riêng trên keel–stem. Cao độ dải, rộng, góc và số lượng đều chỉnh được.",
+    "Lifting":u"Gân nâng là tùy chọn dưới đáy, khác dải chine vỏ. Chọn số lượng, vị trí và rộng; kéo tới F trên keel–stem hoặc kết thúc sớm. Độ thẳng hình cạnh chỉ điều chỉnh trong giới hạn mặt đáy.",
+    "Stern":u"Các đường chính cùng bán kính bo XY; cung tròn 90° tiếp tuyến với thân và đường ngang đuôi. Đoạn làm êm đặt sau cung bo, giữ cung không xiên. Transom là một mặt phẳng trim theo biên kín, không chia quạt. Kiểm tra kín vỏ native trước khi tính thủy tĩnh.",
+    "Chine and Sheer":u"Chine trong dưới định nghĩa đáy chính và beta dây cung ky–chine. Chọn khóa cao độ ở trang Dải chine vỏ để chỉnh cao hai trạm; hoặc bỏ khóa để nhập beta. Không có B_keel hay sườn fairing Vessel. G0 là dạng tương đương, chưa khớp chính xác toàn bộ tàu mẫu."})
+
+
+def r3_shape_from_params(params):
+    q=r3_shape_defaults();u=float(params.units_per_meter)
+    for key,attr,label,lo,hi,step,unit,group,dec,tip in R4_FIELDS:
+        value=float(getattr(params,attr,q[key]))
+        if attr in ("length","beam","depth"):value/=u
+        if key in ("sheer_stern_height_ratio","chine_join_height_ratio"):value/=float(params.depth)/u
+        q[key]=value
+    q["bulwark_enabled"]=int(bool(getattr(params,"planing_r5_bulwark_enabled",True)))
+    q["chine_height_mode"]=int(bool(getattr(params,"planing_r6_chine_height_mode",True)))
+    q["strake_to_bow"]=int(bool(getattr(params,"planing_r6_strake_to_bow",True)))
+    if not q["chine_height_mode"] and getattr(params,"planing_r4_link_beta",False):q["beta_mid_deg"]=q["beta_deg"]
+    return r3_validate_shape(q)
+
+
+def r3_params_from_shape(shape,template=None):
+    q=r3_validate_shape(shape);p=r6_old_params(q,template)
+    p.planing_r6_chine_height_mode=bool(q["chine_height_mode"]);p.planing_r6_strake_to_bow=bool(q["strake_to_bow"])
+    p.planing_r6_active_band=1
+    return p
+
+
+def r5_preset(name):
+    old_name="g0" if name=="g0_lifting" else name
+    q,mission=r6_old_preset(old_name)
+    if name=="savitsky":q.update(band_count=0,chine_height_mode=0,beta_deg=18.,beta_mid_deg=18.,strake_to_bow=0)
+    elif name=="g0_lifting":q.update(strake_count=2,strake_to_bow=1)
+    return r3_validate_shape(q),mission
+
+
+def build_ui_parameter_specs(params):
+    if not r3_is_planing(params):return build_vessel_ui_parameter_specs(params)
+    out=[];count=int(getattr(params,"planing_r5_strake_count",0));active=int(getattr(params,"planing_r5_active_strake",1))
+    bands=int(getattr(params,"planing_r6_band_count",2));band=int(getattr(params,"planing_r6_active_band",1))
+    height=bool(getattr(params,"planing_r6_chine_height_mode",True))
+    for key,attr,label,lo,hi,step,unit,group,dec,tip in R4_FIELDS:
+        if key.startswith("strake") and key[6:7].isdigit():
+            if int(key[6])>count or int(key[6])!=active:continue
+            if key.endswith("end_ratio") and getattr(params,"planing_r6_strake_to_bow",True):continue
+            label=u"Gân nâng %d — %s"%(active,label)
+        if key.startswith("band") and key[4:5].isdigit():
+            if int(key[4])>bands or int(key[4])!=band:continue
+            label=u"Dải %d — %s"%(band,label)
+        if key.startswith("lower_") and (band!=1 or bands<1):continue
+        spec=ParameterSpec(attr,label,lo,hi,step,unit,group,dec,float(params.units_per_meter) if attr in ("length","beam","depth") else 1.,tip)
+        spec.section=(u"Dải %d đang chỉnh"%band if group=="Bands" else u"Gân nâng tùy chọn" if group=="Lifting" else u"Tham số đường chuẩn")
+        out.append(spec)
+    out.append(ParameterSpec("draft",u"Mớn nước tĩnh T",0.,10.,.01,u"m","Dimensions",3,float(params.units_per_meter),u"Điều kiện thủy tĩnh, không ép hình học."))
+    out.append(ParameterSpec("body_station_count",u"Số sườn chia đều",3.,31.,1.,u"sườn","Method",0,1.,u"Chỉ đổi khung và bảng xuất, không đổi mặt."))
+    return out
+
+
+def r6_build_bands(self,layout):
+    self.r6_height_check=forms.CheckBox(Text=u"Khóa cao độ dải dưới; beta được tính lại")
+    self.r6_height_check.Checked=bool(getattr(self.params,"planing_r6_chine_height_mode",True));self.r6_height_check.CheckedChanged+=self.r6_toggle_height
+    layout.AddRow(self.r6_height_check)
+    count=int(getattr(self.params,"planing_r6_band_count",2))
+    self.r6_band_drop=forms.DropDown();self.r6_band_drop.DataStore=[u"Dải %d%s"%(i,u" — dưới" if i==1 else u" — trên" if i==2 else u"") for i in range(1,count+1)] if count else [u"Không có dải kép"]
+    self.r6_band_drop.SelectedIndex=max(0,min(max(0,count-1),int(getattr(self.params,"planing_r6_active_band",1))-1));self.r6_band_drop.Enabled=count>0
+    self.r6_band_drop.SelectedIndexChanged+=self.r6_select_band;layout.AddRow(r3_label(u"Dải đang chỉnh"),self.r6_band_drop,None)
+
+
+def r6_select_band(self,sender=None,event=None):
+    if self.updating_controls:return
+    self.params.planing_r6_active_band=int(self.r6_band_drop.SelectedIndex)+1;self.r3_rebuild_parameters()
+
+
+def r6_toggle_height(self,sender=None,event=None):
+    if self.updating_controls:return
+    # Copy the currently resolved heights/beta before changing the controlling variables.
+    q=r3_shape_from_params(self.params)
+    if not q["chine_height_mode"]:
+        d=r3_rail_data(q);rail=dict(d["rails"])["Chine_01_Lower"]
+        self.params.planing_r6_lower_aft_height_m=rail[0][2]
+        self.params.planing_r6_lower_mid_height_m=r3_curve_point_at_x(rail,d["knots"],q["length_m"]*q["beta_station_ratio"])[2]
+    else:
+        self.params.deadrise_midship_angle=q["beta_deg"];self.params.planing_r4_beta_mid_deg=q["beta_mid_deg"]
+    self.params.planing_r6_chine_height_mode=bool(self.r6_height_check.Checked)
+    self.r3_rebuild_parameters();self.r4_after_change("planing_r6_chine_height_mode");self.schedule_live_preview()
+
+
+def r4_build_beta_link(self,layout):
+    self.r4_link_beta_check=forms.CheckBox(Text=u"Giữ beta_M = beta_T (khi nhập beta)")
+    self.r4_link_beta_check.Checked=bool(getattr(self.params,"planing_r4_link_beta",False));self.r4_link_beta_check.CheckedChanged+=self.r4_on_beta_link
+    layout.AddRow(self.r4_link_beta_check)
+
+
+def r6_build_lifting(self,layout):
+    self.r6_to_bow_check=forms.CheckBox(Text=u"Kéo các gân nâng tới F trên keel–stem")
+    self.r6_to_bow_check.Checked=bool(getattr(self.params,"planing_r6_strake_to_bow",True));self.r6_to_bow_check.CheckedChanged+=self.r6_toggle_bow
+    layout.AddRow(self.r6_to_bow_check)
+    count=int(getattr(self.params,"planing_r5_strake_count",0));self.r5_active_strake_drop=forms.DropDown()
+    self.r5_active_strake_drop.DataStore=[u"Gân nâng %d"%i for i in range(1,count+1)] if count else [u"Chưa bật gân nâng"]
+    self.r5_active_strake_drop.SelectedIndex=max(0,min(max(0,count-1),int(getattr(self.params,"planing_r5_active_strake",1))-1));self.r5_active_strake_drop.Enabled=count>0
+    self.r5_active_strake_drop.SelectedIndexChanged+=self.r5_select_strake;layout.AddRow(r3_label(u"Gân nâng đang chỉnh"),self.r5_active_strake_drop,None)
+
+
+def r6_toggle_bow(self,sender=None,event=None):
+    if self.updating_controls:return
+    self.params.planing_r6_strake_to_bow=bool(self.r6_to_bow_check.Checked);self.r3_rebuild_parameters();self.r4_after_change("planing_r6_strake_to_bow");self.schedule_live_preview()
+
+
+def r3_apply_control_state(self):
+    r6_old_control_state(self)
+    if not r3_is_planing(self.params):return
+    height=bool(getattr(self.params,"planing_r6_chine_height_mode",True))
+    for attr in ["deadrise_midship_angle","planing_r4_beta_mid_deg","planing_r6_lower_aft_height_m","planing_r6_lower_mid_height_m"]:
+        controls=self.parameter_controls.get(attr)
+        if controls:
+            enabled=(height if attr.startswith("planing_r6_lower") else not height)
+            if attr=="planing_r4_beta_mid_deg" and getattr(self.params,"planing_r4_link_beta",False):enabled=False
+            controls["numeric"].Enabled=enabled;controls["slider"].Enabled=enabled
+    if hasattr(self,"r4_link_beta_check"):self.r4_link_beta_check.Enabled=not height
+
+
+def r4_after_change(self,key):
+    if not r3_is_planing(self.params) or self.updating_controls:return
+    self.r5_clear_comb()
+    bands=int(getattr(self.params,"planing_r6_band_count",2));count=int(self.params.planing_r5_strake_count)
+    self.params.total_knuckle_count_per_side=(2*bands if bands else 1)+2*count
+    self.params.lower_chine_max_beam_ratio=self.params.planing_r4_chine_beam_m*self.params.units_per_meter/self.params.beam
+    try:
+        q=r3_shape_from_params(self.params)
+        self.params.deadrise_midship_angle=q["beta_deg"];self.params.planing_r4_beta_mid_deg=q["beta_mid_deg"]
+        self.refresh_parameter_control("deadrise_midship_angle");self.refresh_parameter_control("planing_r4_beta_mid_deg")
+    except Exception:pass
+    if key in ("planing_r6_band_count","planing_r5_strake_count"):
+        self.params.planing_r6_active_band=max(1,min(max(1,bands),int(getattr(self.params,"planing_r6_active_band",1))))
+        self.params.planing_r5_active_strake=max(1,min(max(1,count),int(self.params.planing_r5_active_strake)))
+        self.r3_rebuild_parameters()
+    self.r3_apply_control_state();self.r4_line_label.Text=u"Tham số đã đổi; kiểm tra đường và kín vỏ trước khi tính."
+    if hasattr(self,"r5_qa_text"):self.r5_qa_text.Text=u"Bộ tham số mới chưa được kiểm tra."
+    if hasattr(self,"r6_clear_results"):self.r6_clear_results(u"Hình học đã đổi; cần tính lại.")
+
+
+def r5_apply_preset(self,sender=None,event=None):
+    try:
+        self.r3_check_resistance_type();index=int(self.r5_preset_drop.SelectedIndex);name=["g0","savitsky","g0_lifting"][max(0,min(2,index))]
+        q,mission=r5_preset(name)
+        fields=None if mission is None else dict((k,u";".join(TEXT_TYPE(x) for x in v) if isinstance(v,list) else TEXT_TYPE(v)) for k,v in mission.items())
+        self.r5_apply_shape(q,fields)
+        self.r4_line_label.Text=u"Đã nạp %s. Các tham số vẫn chỉnh được; chạy QA trước khi dựng vỏ."%name
+    except Exception as error:self.status_label.Text=u"Không áp dụng được mẫu: %s"%TEXT_TYPE(error)
+
+
+def r4_decode_shape(payload):
+    schema=payload.get("schema")
+    if schema not in ("MODEL112_PLANING_R5","MODEL112_PLANING_R5_FIX3") or payload.get("units")!="metres_full_breadths_degrees":raise ValueError(u"Cần JSON R5 đúng đơn vị mét / toàn rộng / độ.")
+    source=dict(payload.get("shape",{}))
+    if schema=="MODEL112_PLANING_R5":
+        source.setdefault("chine_stern_xz_deg",float(source.get("bottom_rocker_deg",0.)));source.setdefault("strake_bend_ratio",.55)
+        if set(r6_old_defaults())-set(source):raise ValueError(u"Bộ tham số R5 cũ không đầy đủ.")
+        source.update(dict((k,v) for k,v in r6_extra_defaults().items() if k not in source))
+        source.update(band_count=0,chine_height_mode=0,strake_to_bow=0)
+    elif set(r3_shape_defaults())-set(source):raise ValueError(u"Bộ tham số FIX3 không đầy đủ.")
+    q=r3_validate_shape(source);r3_rail_data(q);return q
+
+
+def r4_parameter_summary(params):
+    q=r3_shape_from_params(params)
+    return u"Planing FIX4 | L %.3f m | B_S %.4f m | B_C trong %.4f m | %d dải kép + %d gân nâng/mạn | beta %.2f°/%.2f°"%(q["length_m"],q["beam_m"],q["chine_beam_m"],q["band_count"],q["strake_count"],q["beta_deg"],q["beta_mid_deg"])
+
+
+# -*- coding: utf-8 -*-
+def r4_add_transom_curves(geometry,units,baseline,force=False):
+    ids=[]
+    if not force and not getattr(PARAMS,"show_transom_frame",True):return ids
+    d=geometry["rail_data"]
+    for side in ([1] if PARAMS.create_half_model else [1,-1]):
+        for row in d["transom_boundary"]:
+            oid=add_curve_on_layer(r3_curve([(x,side*y,z) for x,y,z in row],[0.]*(len(row)-1)+[1.]*(len(row)-1),units,baseline),LAYER_TRANSOM_FRAME)
+            if oid is not None:ids.append(oid)
+        for (name,cps),radius in zip(d["rails"], [d["rail_radii"][name] for name,c in d["rails"]]):
+            x,y,z=cps[0];arc=[(x,side*y,z),(x-radius,side*y,z),(x-radius,side*(y-radius),z)]
+            layer=hull_feature_layer_for_label(name)
+            if radius>1e-10:
+                oid=add_curve_on_layer(r3_curve(arc,[0.,0.,1.,1.],units,baseline,[1.,math.sqrt(.5),1.]),layer)
+                if oid is not None:ids.append(oid)
+            # Each feature wraps around its circular corner and returns across
+            # the planar transom. These guide curves do not split the planar face.
+            if y-radius>1e-10:
+                oid=add_curve_on_layer(rg.LineCurve(rg.Point3d((x-radius)*units,side*(y-radius)*units,z*units+baseline),rg.Point3d((x-radius)*units,0.,z*units+baseline)),layer)
+                if oid is not None:ids.append(oid)
+        a=d["transom_boundary"][-1][-1];b=(a[0],0.,a[2])
+        oid=add_curve_on_layer(rg.LineCurve(rg.Point3d(a[0]*units,side*a[1]*units,a[2]*units+baseline),rg.Point3d(b[0]*units,0.,b[2]*units+baseline)),LAYER_TRANSOM_FRAME)
+        if oid is not None:ids.append(oid)
+    return ids
+
+
+def r4_line_report(shape):
+    report=r6_old_line_report(shape);d=r3_rail_data(shape);p=d["shape"]
+    report["bands_per_side"]=p["band_count"];report["band_measurements"]=[]
+    rails=dict(d["rails"])
+    for i in range(1,p["band_count"]+1):
+        inner="Chine_01_Lower" if i==1 else "Chine_Band_%02d_Inner"%i;outer="Chine_Band_%02d_Outer"%i
+        values=[]
+        for ratio in [.15,.35,.55]:
+            x=p["length_m"]*ratio;a,b=[r3_curve_point_at_x(rails[n],d["knots"],x) for n in [inner,outer]]
+            values.append(dict(x_m=x,width_m=b[1]-a[1],slope_deg=math.degrees(math.atan2(a[2]-b[2],b[1]-a[1]))))
+        report["band_measurements"].append(dict(band=i,sections=values,bow_point_m=rails[inner][-1]))
+    return report
+
+
+def r4_check_lines(self,sender=None,event=None):
+    try:
+        self.r3_check_resistance_type();q=r3_shape_from_params(self.params);r=r4_line_report(q)
+        lines=[r4_parameter_summary(self.params),u"Đường: %s | Kín vỏ native: chưa kiểm tra."%(u"ĐẠT" if r["line_constraints_pass"] else u"CẦN CHỈNH"),
+            u"H_F chính %.4f m | mép mạn giả %.4f m | alpha %.3f°"%(r["H_F_m"],r["top_bulwark_bow_m"],r["alpha_measured_deg"]),
+            u"Đổi cong keel/stem ngoài ý muốn: %d | đường bằng: %d"%(r["reverse_profile_curvature_samples"],r["unexpected_fore_XY_curvature_samples"])]
+        for band in r["band_measurements"]:
+            lines.append(u"Dải %d: "%band["band"]+u"; ".join(u"X %.3f: rộng %.3f mm, dốc %.3f°"%(s["x_m"],1000.*s["width_m"],s["slope_deg"]) for s in band["sections"]))
+        lines.append(u"Savitsky: "+(u"; ".join(r["savitsky_scope_reasons"]) or u"hình học trong phạm vi đối chiếu; còn kiểm tra tải/tốc độ/vùng ướt"))
+        text=u"\n".join(lines)
+        if hasattr(self,"r5_qa_text"):self.r5_qa_text.Text=text
+        self.r4_line_label.Text=u"Đã đo đường. Xem Tiết diện–QA; kiểm tra kín vỏ trước khi tính thủy tĩnh."
+        self.status_label.Text=u"Đã kiểm tra đường; chưa nghiệm thu kín vỏ."
+    except Exception as error:
+        self.r4_line_label.Text=u"Chưa dựng được: %s"%TEXT_TYPE(error)
+        if hasattr(self,"r5_qa_text"):self.r5_qa_text.Text=self.r4_line_label.Text
+
+
+# -*- coding: utf-8 -*-
+R6_SURVEY_KEYS=["beta_deg","rake_deg","chine_beam_m","lower_aft_height_m","lower_mid_height_m",
+    "band1_width_m","band1_slope_deg","band2_aft_height_m","band2_mid_height_m","band2_bow_height_m",
+    "band2_width_m","chine_entry_xy_deg","chine_entry_xz_deg","sheer_sag_ratio"]
+
+
+def r6_grid_shapes(base,axes):
+    if not axes:raise ValueError(u"Chọn ít nhất một tham số và nhập Min / Max / Bước.")
+    names=[key for key,a,b,s in axes]
+    if len(names)!=len(set(names)):raise ValueError(u"Mỗi tham số chỉ chọn một lần.")
+    if "beta_deg" in names and any(k in names for k in ["lower_aft_height_m","lower_mid_height_m"]):raise ValueError(u"Chọn khảo sát beta HOẶC cao độ dải dưới, tránh hai điều khiển mâu thuẫn.")
+    grid=[dict(base)]
+    for key,a,b,step in axes:
+        if key not in R6_SURVEY_KEYS:raise ValueError(u"Tham số khảo sát không hỗ trợ: %s"%key)
+        a,b,step=[p112_number(v,key,-1e6,1e6) for v in [a,b,step]]
+        if step<=0. or b<a:raise ValueError(u"Cần Max >= Min và Bước > 0.")
+        n=int(math.floor((b-a)/step+1e-9))+1
+        if n>100 or len(grid)*n>100:raise ValueError(u"Tổ hợp vượt 100 mẫu; tăng Bước hoặc giảm khoảng khảo sát.")
+        next_grid=[]
+        for q in grid:
+            for i in range(n):
+                p=dict(q);p[key]=a+i*step
+                if key=="beta_deg":p.update(chine_height_mode=0,beta_mid_deg=p[key])
+                if key in ("lower_aft_height_m","lower_mid_height_m"):p["chine_height_mode"]=1
+                next_grid.append(p)
+        grid=next_grid
+    queue=[("M0",dict(base))];seen=set([json.dumps(base,sort_keys=True)])
+    for q in grid:
+        try:q=r3_validate_shape(q)
+        except Exception:pass  # Retain invalid candidates so their rejection has an explicit result.
+        signature=json.dumps(q,sort_keys=True)
+        if signature in seen:continue
+        seen.add(signature);queue.append(("P%03d"%len(queue),q))
+    if len(queue)>100:raise ValueError(u"Gồm M0 vượt 100 mẫu; giảm số tổ hợp.")
+    return queue
+
+
+def r6_heading(text):
+    label=forms.Label(Text=text);label.Font=drawing.Font(label.Font.Family,11,drawing.FontStyle.Bold)
+    return label
+
+
+def r3_build_resistance(self):
+    self.r3_res_rows,self.r3_res_choices=[],[];self.r3_res_running,self.r3_res_cancel=False,False
+    self.r3_res_doc=int(sc.doc.RuntimeSerialNumber);self.r3_res_timer=forms.UITimer();self.r3_res_timer.Interval=.05;self.r3_res_timer.Elapsed+=self.r3_res_tick
+    self.r3_mission_fields={};root=forms.DynamicLayout();root.Padding=drawing.Padding(8);root.Spacing=drawing.Size(8,7)
+    self.r3_res_type_label=r3_label(u"Dùng thân đang nhập ở mode 1. Tất cả phương án so sánh cùng khối lượng, LCG, KG và tốc độ.")
+    root.AddRow(self.r3_res_type_label)
+    root.AddRow(r6_heading(u"1. Chọn thân và kiểm tra hình học"))
+    row=forms.DynamicLayout();row.Spacing=drawing.Size(6,0)
+    for text,handler in [(u"Kiểm tra đường",self.r4_check_lines),(u"Kiểm tra kín vỏ",self.r5_check_closed),
+                         (u"Nạp thân chuẩn + dữ liệu thử",self.r5_load_trial_hull)]:
+        b=forms.Button(Text=text);b.Click+=handler;row.AddRow(b)
+    root.AddRow(row)
+    root.AddRow(r3_label(u"Lần đầu: nạp thân chuẩn Savitsky 12,3 m để thử quy trình. Thân G0 có dải/bo sẽ được kiểm tra hình học và thủy tĩnh; Savitsky cơ bản có thể ngoài phạm vi."))
+    root.AddRow(r6_heading(u"2. Nhập tải và tốc độ"))
+    trial=r5_preset("savitsky")[1];form=forms.DynamicLayout();form.Spacing=drawing.Size(8,4)
+    fields=[("mass_kg",u"Khối lượng đầy tải (kg)"),("lcg_m",u"LCG từ bao đuôi X=0 (m)"),
+        ("kg_m",u"KG trên baseline (m)"),("design_speed_kn",u"Tốc độ dùng xếp hạng (kn)"),
+        ("speeds_kn",u"Các tốc độ cần tính (ngăn bằng ;)"),("thrust_height_m",u"Cao đường lực đẩy (m; trống = KG)"),
+        ("rho_kg_m3",u"Khối lượng riêng nước (kg/m3)"),("nu_m2_s",u"Độ nhớt động học (m2/s)"),
+        ("gm_min_m",u"GM tối thiểu do người dùng đặt (m)"),("freeboard_min_m",u"Mạn khô tối thiểu (m)")]
+    self.r6_advanced=forms.DynamicLayout();self.r6_advanced.Spacing=drawing.Size(8,4);self.r6_advanced.Visible=False
+    for i in range(0,len(fields),2):
+        widgets=[]
+        for key,label in fields[i:i+2]:
+            value=trial[key];text=u";".join(TEXT_TYPE(x) for x in value) if isinstance(value,list) else TEXT_TYPE(value)
+            field=forms.TextBox(Text=text);field.Width=140;self.r3_mission_fields[key]=field;widgets.extend([r3_label(label),field])
+        (form if i<6 else self.r6_advanced).AddRow(*widgets)
+    root.AddRow(form)
+    self.r6_advanced_check=forms.CheckBox(Text=u"Hiện điều kiện nước và ngưỡng GM / mạn khô");self.r6_advanced_check.CheckedChanged+=self.r6_toggle_advanced
+    root.AddRow(self.r6_advanced_check);root.AddRow(self.r6_advanced)
+    load=forms.Button(Text=u"Điền lại dữ liệu thử 4.000 kg / 30–35 kn");load.Click+=self.r5_load_trial_mission;root.AddRow(load)
+    root.AddRow(r6_heading(u"3. Tính một thân hoặc tạo các phương án"))
+    row=forms.DynamicLayout();row.Spacing=drawing.Size(6,0)
+    for text,handler in [(u"Tính thân hiện tại",self.r3_res_single),(u"Chỉ đối chiếu công thức Savitsky",self.r5_trial_solver)]:
+        b=forms.Button(Text=text);b.Click+=handler;row.AddRow(b)
+    root.AddRow(row)
+    root.AddRow(r3_label(u"Muốn khảo sát: chọn tối đa 3 biến, nhập Min / Max / Bước. Ví dụ beta: 16 / 20 / 2 tạo 16°, 18°, 20°. M0 luôn là thân hiện tại."))
+    specs=dict((f[0],f) for f in R4_FIELDS);labels=[specs[k][2] for k in R6_SURVEY_KEYS];base=r3_shape_defaults()
+    self.r6_axis_rows=[];grid=forms.DynamicLayout();grid.Spacing=drawing.Size(8,4)
+    grid.AddRow(r3_label(u"Dùng"),r3_label(u"Tham số"),r3_label(u"Min"),r3_label(u"Max"),r3_label(u"Bước"))
+    for i in range(3):
+        use=forms.CheckBox();use.Checked=i==0;drop=forms.DropDown();drop.DataStore=labels;drop.SelectedIndex=i;drop.Width=320
+        key=R6_SURVEY_KEYS[i];v=base[key];span=[2.,1.,.1][i];step=[2.,1.,.1][i]
+        a=forms.TextBox(Text=TEXT_TYPE(v-span));b=forms.TextBox(Text=TEXT_TYPE(v+span));s=forms.TextBox(Text=TEXT_TYPE(step))
+        for field in [a,b,s]:field.Width=95
+        entry=(use,drop,a,b,s);self.r6_axis_rows.append(entry)
+        drop.SelectedIndexChanged+=lambda sender,event,entry=entry:self.r6_axis_changed(entry)
+        grid.AddRow(*entry)
+    root.AddRow(grid)
+    row=forms.DynamicLayout();row.Spacing=drawing.Size(6,0)
+    batch=forms.Button(Text=u"Tạo phương án và so sánh");batch.Click+=self.r3_res_batch
+    stop=forms.Button(Text=u"Dừng sau mẫu hiện tại");stop.Click+=self.r3_res_stop;row.AddRow(batch,stop,None);root.AddRow(row)
+    root.AddRow(r3_label(u"Giữ cùng tải và trọng tâm; giải lại mớn và chúi tĩnh cho từng phương án. Chỉ xếp hạng khi vỏ kín, thủy tĩnh đạt và mọi tốc độ nằm trong phạm vi công thức."))
+    root.AddRow(r6_heading(u"4. Đọc kết quả và chọn thân"))
+    self.r6_table_host=forms.Panel();root.AddRow(self.r6_table_host)
+    self.r3_res_case=forms.DropDown();self.r3_res_case.Width=400
+    row=forms.DynamicLayout();row.Spacing=drawing.Size(6,0);row.AddRow(self.r3_res_case)
+    for text,handler in [(u"Dựng mẫu chọn ở mode 1",self.r3_res_draw),(u"Tính lại mẫu chọn",self.r3_res_recheck),(u"Xuất kết quả",self.r3_res_export)]:
+        b=forms.Button(Text=text);b.Click+=handler;row.AddRow(b)
+    root.AddRow(row)
+    self.r6_details_check=forms.CheckBox(Text=u"Hiện chi tiết và lý do loại mẫu");self.r6_details_check.CheckedChanged+=self.r6_toggle_details;root.AddRow(self.r6_details_check)
+    self.r3_res_report=forms.TextArea();self.r3_res_report.ReadOnly=True;self.r3_res_report.Height=230;self.r3_res_report.Visible=False
+    model112_set_table_font(self.r3_res_report);root.AddRow(self.r3_res_report)
+    self.r3_res_status=r3_label(u"Chưa tính. Đã điền dữ liệu thử; vẫn sửa được và không phải tải đo của G0.");root.AddRow(self.r3_res_status)
+    self.r6_render_table([])
+    scroll=forms.Scrollable();scroll.Content=root;return scroll
+
+
+def r6_axis_changed(self,entry):
+    key=R6_SURVEY_KEYS[int(entry[1].SelectedIndex)]
+    try:q=r3_shape_from_params(self.params)
+    except Exception:q=r3_shape_defaults()
+    v=q[key];step=2. if key=="beta_deg" else 1. if key=="rake_deg" else .1 if key=="chine_beam_m" else .01 if key.endswith("_m") else .5 if key.endswith("deg") else .01
+    for widget,value in zip(entry[2:],[v-step,v+step,step]):widget.Text=TEXT_TYPE(value)
+
+
+def r6_sync_axes(self):
+    for entry in getattr(self,"r6_axis_rows",[]):self.r6_axis_changed(entry)
+
+
+def r6_toggle_advanced(self,sender=None,event=None):self.r6_advanced.Visible=bool(self.r6_advanced_check.Checked)
+
+
+def r6_toggle_details(self,sender=None,event=None):self.r3_res_report.Visible=bool(self.r6_details_check.Checked)
+
+
+def r6_clear_results(self,message=u"Cần tính lại."):
+    if getattr(self,"r3_res_running",False):
+        self.r3_res_timer.Stop();self.r3_res_running=False;self.r3_res_cancel=True;self.r3_res_queue=[]
+    self.r3_res_rows=[];self.r3_res_choices=[]
+    if hasattr(self,"r3_res_case"):self.r3_res_case.DataStore=[]
+    if hasattr(self,"r3_res_report"):self.r3_res_report.Text=message
+    if hasattr(self,"r3_res_status"):self.r3_res_status.Text=message
+    if hasattr(self,"r6_table_host"):self.r6_render_table([])
+
+
+def r6_render_table(self,rows):
+    table=forms.DynamicLayout();table.Spacing=drawing.Size(16,5)
+    headers=[u"Mẫu",u"Hình học",u"Thủy tĩnh",u"Sức cản",u"R thiết kế (kN)",u"Hạng"]
+    table.AddRow(*[r6_heading(s) for s in headers]);self.r6_table_values=[]
+    for c in rows:
+        h=c.get("hydro",{});curve=c.get("curve",[])
+        resistance=(u"Đạt" if c.get("rank") else u"Ngoài phạm vi" if any(r.get("status")=="OUT_OF_SCOPE" for r in curve) else u"Chưa đạt / chưa tính")
+        hydro=u"Đạt" if h.get("status")=="OK" and h.get("GM_m",-1e9)>=c["mission"]["gm_min_m"] and h.get("freeboard_m",-1e9)>=c["mission"]["freeboard_min_m"] else u"Chưa đạt / chưa tính"
+        values=[c["case_id"],u"Kín" if c.get("geometry_status")=="CLOSED" else u"Lỗi / chưa kiểm",hydro,resistance,
+            u"%.3f"%(c["objective_R_N"]/1000.) if c.get("rank") else u"—",TEXT_TYPE(c["rank"]) if c.get("rank") else u"—"]
+        self.r6_table_values.append(values);table.AddRow(*[r3_label(v) for v in values])
+    if not rows:table.AddRow(r3_label(u"Chưa có kết quả."))
+    self.r6_table_host.Content=table
+
+
+def r3_res_batch(self,sender=None,event=None):
+    try:
+        self.r3_check_resistance_type();q=r3_shape_from_params(self.params);self.r3_res_mission=self.r3_read_mission(q)
+        axes=[]
+        for use,drop,a,b,s in self.r6_axis_rows:
+            if bool(use.Checked):axes.append((R6_SURVEY_KEYS[int(drop.SelectedIndex)],a.Text.replace(",","."),b.Text.replace(",","."),s.Text.replace(",",".")))
+        queue=r6_grid_shapes(q,axes);self.r3_res_queue=queue;self.r3_res_total=len(queue);self.r3_res_seed_value=None
+        self.r6_clear_results(u"Đang xử lý %d mẫu; có cả thân gốc M0."%len(queue))
+        self.r3_res_running,self.r3_res_cancel=True,False;self.r3_res_doc=int(sc.doc.RuntimeSerialNumber);self.r3_res_timer.Start()
+    except Exception as error:self.r3_res_error(error)
+
+
+def r3_res_refresh(self):
+    ranked=p112_rank_cases(self.r3_res_rows);self.r3_res_choices=ranked+[c for c in self.r3_res_rows if c not in ranked]
+    self.r3_res_case.DataStore=[u"%s | %s | hạng %s"%(c["case_id"],c["status"],c.get("rank") or u"—") for c in self.r3_res_choices]
+    if self.r3_res_choices:self.r3_res_case.SelectedIndex=0
+    self.r6_render_table(self.r3_res_choices)
+    lines=[u"Cùng tải và trọng tâm. Kết quả Savitsky là ước tính thân trần nước tĩnh; chưa là CFD hoặc công suất máy.",
+        u"Đồng hạng 0,5% hoặc 1 N là quy ước hiển thị, chưa là bất định hiệu chuẩn."]
+    if ranked:lines.append(u"Tốt nhất trong các mẫu đạt: %s | R %.3f kN."%(ranked[0]["case_id"],ranked[0]["objective_R_N"]/1000.))
+    for c in self.r3_res_rows:
+        lines.extend([u"",u"%s | %s"%(c["case_id"],c["status"])])
+        h=c.get("hydro",{})
+        if h:lines.append(u"V %.5f m³ | T đuôi %.4f m | chúi tĩnh %.3f° | GM %.4f m | mạn khô %.4f m"%(h["volume_m3"],h["draft_at_stern_m"],h["static_trim_deg"],h["GM_m"],h["freeboard_m"]))
+        for r in c.get("curve",[]):
+            if c.get("rank"):lines.append(u"%.2f kn: R %.3f kN | PE %.3f kW | trim %.3f°"%(r["speed_kn"],r["R_N"]/1000.,r["PE_kW"],r["trim_deg"]))
+            else:lines.append(u"%.2f kn: %s — %s"%(r["speed_kn"],r["status"],r.get("reason",u"")))
+        if c.get("reason"):lines.append(u"Lý do: "+c["reason"])
+    self.r3_res_report.Text=u"\n".join(lines)
+    self.r3_res_status.Text=u"Đã xử lý %d mẫu; %d mẫu đủ điều kiện xếp hạng. Xem chi tiết để biết lý do loại."%(len(self.r3_res_rows),len(ranked))
+
+
+def r5_trial_solver(self,sender=None,event=None):
+    try:
+        self.r3_check_resistance_type();q=r3_shape_from_params(self.params);m=self.r3_read_mission(q)
+        self.r6_clear_results();lines=[u"ĐỐI CHIẾU CÔNG THỨC — chưa chạy thủy tĩnh / GM, chưa xếp hạng."]
+        for v in m["speeds_kn"]:
+            r=p112_resistance(q,m,v)
+            if r["status"]=="OK":lines.append(u"%.2f kn | R %.3f N | PE %.3f kW | trim %.3f°"%(v,r["R_N"],r["PE_kW"],r["trim_deg"]))
+            else:lines.append(u"%.2f kn | %s: %s"%(v,r["status"],r.get("reason",u"")))
+        lines.append(u"Mốc kiểm tra mã của thân chuẩn chưa sửa: 30 kn = 5802,03 N; 35 kn = 6475,49 N. Đây không phải số đo thực nghiệm.")
+        self.r3_res_report.Text=u"\n".join(lines);self.r6_details_check.Checked=True;self.r3_res_report.Visible=True
+        self.r3_res_status.Text=u"Đã đối chiếu công thức. Tính thân hiện tại để kiểm tra thêm vỏ kín và thủy tĩnh."
+    except Exception as error:self.r3_res_error(error)
+
+
+
+# FIX4: preserve shared Vessel handlers; resize is explicit and UI-only.
+r7_old_parameter_summary=r4_parameter_summary
+r7_old_check_type=r3_check_resistance_type
+r7_old_apply_shape=r5_apply_shape
+r7_old_set_type=r3_set_hull_type
+r7_old_reset_document=r3_reset_document
+r7_old_closed=r3_on_closed
+r7_old_generate_hull=r3_generate_hull
+r7_old_control_state=r3_apply_control_state
+
+# -*- coding: utf-8 -*-
+# FIX4 resize is an explicit UI operation, never part of resistance sampling.
+def r7_resize_defaults():
+    return dict(enabled=True,lock_forefoot=False,lock_run=False,lock_entry_angles=False)
+
+
+def r7_angle_rescale(angle,old_span,new_span):
+    if min(old_span,new_span)<=1e-8:raise ValueError(u"Không đủ chiều dài cho đoạn đường đang điều chỉnh.")
+    return math.degrees(math.atan(math.tan(math.radians(angle))*old_span/new_span))
+
+
+def r7_shape_origins(p):
+    H=p["depth_m"];z0=H*p["stern_height_ratio"];zs=H*p["sheer_stern_height_ratio"]
+    rake=math.tan(math.radians(p["transom_rake_deg"]));x0=max(0.,-(zs-z0)*rake)
+    zc=p["lower_aft_height_m"] if p["chine_height_mode"] else z0+.5*p["chine_beam_m"]*p["chine_stern_factor"]*math.tan(math.radians(p["beta_deg"]))
+    return x0,x0+(zc-z0)*rake,x0+(zs-z0)*rake+p["transom_corner_radius_m"]
+
+
+def r5_keel_profile(x0,xr,xf,z0,zf,slope,end_slope):
+    # The analytic elevation law is convex. Refine its Hermite approximation
+    # if the coarse six-span fit introduces a measurable reverse curvature.
+    span=xf-xr;zr=z0+(xr-x0)*slope;rise=zf-zr-slope*span
+    if rise<=0. or end_slope<=slope:raise ValueError(u"Keel: cần z_F cao hơn đoạn đáy kéo dài và tiếp tuyến F lớn hơn góc đáy đuôi.")
+    power=2.*(end_slope-slope)*span/rise-2.
+    if not 1.05<=power<=16.:raise ValueError(u"Keel: phối hợp x_R, x_F, z_F và góc F không tạo đoạn nâng trơn; chỉnh góc F hoặc chiều dài đoạn nâng.")
+    def at(x):
+        s=max(0.,min(1.,(x-xr)/span))
+        if x<=xr:return z0+(x-x0)*slope,slope,0.
+        f=(power+1.)*s**power-power*s**(power+1.)
+        z=z0+(x-x0)*slope+(end_slope-slope)*span*(s**(power+1.)-power*s**(power+2.)/(power+2.))
+        dz=slope+(end_slope-slope)*f
+        dd=(end_slope-slope)/span*power*(power+1.)*s**(power-1.)*(1.-s)
+        return z,dz,dd
+    for count in [6,12,24,48]:
+        xs=[x0,xr]+[xr+span*i/float(count) for i in range(1,count+1)]
+        nodes=[(x,)+at(x) for x in xs];nodes[-1]=(xf,zf,end_slope,0.)
+        pieces=r4_scalar(nodes);minimum=0.
+        for a,b,c in pieces:
+            h=b-a
+            for j in range(1,20):minimum=min(minimum,r4_bezier_jet(c,j/20.)[2][0]/(h*h))
+        if minimum>=-1e-7:return pieces
+    raise ValueError(u"Keel: xấp xỉ đường nâng chưa đạt độ cong; cần chỉnh tổ hợp x_R/x_F/cao F/góc F.")
+
+
+def r7_resize_shape(base,requested,options=None,check=True):
+    """Return an explicit adjusted design and a complete change list.
+
+    Base is the last accepted design, requested contains the new length and all
+    current independent values. Widths/heights/beta-input/alpha are never fitted.
+    Only unlocked longitudinal dependent parameters below may be adjusted.
+    """
+    old=r3_validate_shape(base);p=dict(requested);opts=r7_resize_defaults();opts.update(options or {})
+    L=p112_number(p["length_m"],u"Chiều dài L",2.,100.);p["length_m"]=L;Lo=old["length_m"]
+    if abs(L-Lo)<1e-10 or not opts["enabled"]:
+        q=r3_validate_shape(p)
+        if check:r3_rail_data(q)
+        return q,[]
+    oldF=Lo*old["forefoot_ratio"];oldR=Lo*old["run_ratio"]
+    dz0=old["depth_m"]*(1.-old["chine_join_height_ratio"])
+    dz=p["depth_m"]*(1.-p["chine_join_height_ratio"])
+    if min(dz,dz0)<=1e-8:raise ValueError(u"Cao F phải thấp hơn đỉnh mũi.")
+    # Retain the stem's physical chord slope while moving F along X.
+    if not opts["lock_forefoot"]:p["forefoot_ratio"]=1.-(Lo-oldF)*dz/dz0/L
+    if not .76<=p["forefoot_ratio"]<=.98:
+        raise ValueError(u"L %.3f m không tương thích với cao mũi, cao F và góc mũi đang giữ: x_F/L suy ra %.4f ngoài [0,76;0,98]."%(L,p["forefoot_ratio"]))
+    F=L*p["forefoot_ratio"]
+    if not opts["lock_run"]:
+        wanted=(F-(oldF-oldR))/L
+        maximum=min(.75,p["forefoot_ratio"]-.060001)
+        minimum=.20
+        # Preserve the reference model's actual prismatic construction, not
+        # merely its metadata limit used by the Savitsky applicability check.
+        prism=(abs(old["chine_stern_factor"]-1.)<1e-9 and abs(old["beta_mid_deg"]-old["beta_deg"])<1e-9
+            and old["beta_station_ratio"]<old["run_ratio"]<old["chine_max_ratio"])
+        if prism:
+            minimum=max(minimum,p["beta_station_ratio"]+.010001)
+            maximum=min(maximum,p["chine_max_ratio"]-.010001)
+        if maximum<minimum:raise ValueError(u"Không còn khoảng đặt x_R giữa trạm beta và trạm rộng chine; kiểm tra các trạm đang khóa.")
+        p["run_ratio"]=max(minimum,min(maximum,wanted))
+    # Preserve dimensionless tangent shape in each individual fore/aft span.
+    # Primary input beta and alpha, transverse dimensions and physical shelf
+    # widths/radius stay exactly as requested.
+    if not opts["lock_entry_angles"]:
+        oc0,oc,os=r7_shape_origins(old);nc0,nc,ns=r7_shape_origins(p)
+        p["chine_entry_xy_deg"]=r7_angle_rescale(old["chine_entry_xy_deg"],oldF-Lo*old["chine_max_ratio"],F-L*p["chine_max_ratio"])
+        p["chine_entry_xz_deg"]=r7_angle_rescale(old["chine_entry_xz_deg"],oldF-Lo*old["beta_station_ratio"],F-L*p["beta_station_ratio"])
+        p["chine_stern_xz_deg"]=r7_angle_rescale(old["chine_stern_xz_deg"],Lo*old["beta_station_ratio"]-oc,L*p["beta_station_ratio"]-nc)
+        for k in ["sheer_entry_xy_deg","sheer_entry_xz_deg","sheer_stern_xz_deg"]:
+            old_span=(Lo*(1.-old["sheer_max_ratio"]) if k.endswith("xy_deg") else Lo-os)
+            new_span=(L*(1.-p["sheer_max_ratio"]) if k.endswith("xy_deg") else L-ns)
+            p[k]=r7_angle_rescale(old[k],old_span,new_span)
+        oldstem=r5_convex_stem((oldF,0.,old["depth_m"]*old["chine_join_height_ratio"]),(Lo,0.,old["depth_m"]),old["forefoot_tangent_deg"],old["rake_deg"],old["keel_stem_handle_ratio"],old["stem_tip_handle_ratio"])[0]
+        newstem=r5_convex_stem((F,0.,p["depth_m"]*p["chine_join_height_ratio"]),(L,0.,p["depth_m"]),p["forefoot_tangent_deg"],p["rake_deg"],p["keel_stem_handle_ratio"],p["stem_tip_handle_ratio"])[0]
+        for i in range(2,int(p["band_count"])+1):
+            pre="band%d_"%i
+            oe=r6_stem_at_z(oldstem,old[pre+"bow_height_m"])[0][0];ne=r6_stem_at_z(newstem,p[pre+"bow_height_m"])[0][0]
+            for tail in ["entry_xy_deg","entry_xz_deg"]:
+                p[pre+tail]=r7_angle_rescale(old[pre+tail],oe-Lo*old[pre+"max_ratio"],ne-L*p[pre+"max_ratio"])
+    q=r3_validate_shape(p)
+    if check:
+        report=r4_line_report(q)
+        if not report["line_constraints_pass"]:raise ValueError(u"QA đường chưa đạt sau đổi L: %d mẫu cong keel/stem ngược, %d mẫu đổi cong XY. Cần chỉnh tổ hợp tham số đang khóa."%(report["reverse_profile_curvature_samples"],report["unexpected_fore_XY_curvature_samples"]))
+    changes=[]
+    for key in sorted(q):
+        if key in requested and isinstance(q[key],(int,float)) and abs(q[key]-requested[key])>1e-9:
+            changes.append(dict(key=key,old=requested[key],new=q[key],role="derived" if key in ["beta_deg","beta_mid_deg","knuckle_count"] else "dependent"))
+    return q,changes
+
+
+# -*- coding: utf-8 -*-
+def r7_raw_shape(params):
+    q=r3_shape_defaults();u=float(params.units_per_meter);H=float(params.depth)/u
+    for key,attr,label,lo,hi,step,unit,group,dec,tip in R4_FIELDS:
+        v=float(getattr(params,attr,q[key]))
+        if attr in ("length","beam","depth"):v/=u
+        if key in ("sheer_stern_height_ratio","chine_join_height_ratio"):v/=H
+        q[key]=v
+    q["bulwark_enabled"]=int(bool(getattr(params,"planing_r5_bulwark_enabled",True)))
+    q["chine_height_mode"]=int(bool(getattr(params,"planing_r6_chine_height_mode",True)))
+    q["strake_to_bow"]=int(bool(getattr(params,"planing_r6_strake_to_bow",True)))
+    if not q["chine_height_mode"] and getattr(params,"planing_r4_link_beta",False):q["beta_mid_deg"]=q["beta_deg"]
+    return q
+
+
+def r7_options(params):
+    return dict((k,bool(getattr(params,"planing_r7_"+k,v))) for k,v in r7_resize_defaults().items())
+
+
+def r7_decode_options(value):
+    options=r7_resize_defaults()
+    if value is None:return options
+    if not isinstance(value,dict) or set(value)-set(options):raise ValueError(u"Thiết lập đổi chiều dài không hợp lệ.")
+    for key,v in value.items():
+        if not isinstance(v,bool):raise ValueError(u"Khóa đổi chiều dài phải là true hoặc false.")
+        options[key]=v
+    return options
+
+
+def r7_build_resize(self,layout):
+    layout.AddRow(r6_heading(u"Đổi chiều dài: giữ B, H và kích thước chi tiết"))
+    self.r7_option_checks={}
+    for key,text in [("enabled",u"Tự điều chỉnh đường dọc khi đổi L"),("lock_forefoot",u"Khóa x_F/L khi đổi L"),
+                     ("lock_run",u"Khóa x_R/L khi đổi L"),("lock_entry_angles",u"Khóa góc vào chine / sheer / dải mạn khi đổi L")]:
+        c=forms.CheckBox(Text=text);c.Checked=r7_options(self.params)[key]
+        c.CheckedChanged+=lambda sender,event,key=key:self.r7_options_changed(key)
+        self.r7_option_checks[key]=c;layout.AddRow(c)
+    layout.AddRow(r3_label(u"Alpha giữ nguyên. Nhập beta: giữ beta; khóa cao độ: giữ cao độ và báo beta suy ra. Các khóa này chỉ dùng khi đổi L ở mode 1, không tự sửa mẫu khảo sát."))
+    self.r7_resize_report=forms.TextArea();self.r7_resize_report.ReadOnly=True;self.r7_resize_report.Height=115
+    self.r7_resize_report.Text=getattr(self,"r7_resize_message",u"Chưa đổi chiều dài. Các giá trị phụ thuộc được liệt kê ở đây sau khi đổi L.")
+    layout.AddRow(self.r7_resize_report)
+
+
+def r7_options_changed(self,key):
+    if self.updating_controls:return
+    setattr(self.params,"planing_r7_"+key,bool(self.r7_option_checks[key].Checked))
+    if not getattr(self,"r7_pending",None) and getattr(self,"r7_error_active",False) and getattr(self,"r7_anchor_shape",None) is not None:
+        self.r7_pending=dict(base=dict(self.r7_anchor_shape),document=int(sc.doc.RuntimeSerialNumber))
+        self.r7_message(u"Đã đổi khóa; đang xét lại chiều dài đang nhập từ bộ tham số mốc hợp lệ.")
+    if getattr(self,"r7_pending",None):self.r7_length_timer.Stop();self.r7_length_timer.Start()
+
+
+def r7_message(self,text,error=False):
+    self.r7_resize_message=text
+    if hasattr(self,"r7_resize_report"):self.r7_resize_report.Text=text
+    if error:
+        self.status_label.Text=text;self.diagnostic_label.Text=u"[INVALID] "+text
+
+
+def r7_cancel_pending(self):
+    timer=getattr(self,"r7_length_timer",None)
+    if timer is not None:timer.Stop()
+    self.r7_pending=None;self.r7_error_active=False
+
+
+def r7_reset_resize_state(self):
+    self.r7_cancel_pending()
+    self.r7_anchor_shape=None
+    self.r7_last_resize_changes=[]
+    if r3_is_planing(self.params):
+        try:self.r7_anchor_shape=r3_shape_from_params(self.params)
+        except Exception:pass
+    self.r7_message(u"Chưa đổi chiều dài. Tải và trọng tâm không tự đổi theo L.")
+
+
+def r7_form_init(self):
+    r7_old_form_init(self)
+    self.r7_pending=None;self.r7_error_active=False;self.r7_length_timer=None;self.r7_busy=False
+    self.r7_anchor_shape=None
+    self.r7_length_timer=forms.UITimer();self.r7_length_timer.Interval=.30
+    self.r7_length_timer.Elapsed+=self.r7_length_tick
+    self.r7_reset_resize_state()
+
+
+def r7_queue_length(self,value):
+    if not getattr(self,"r7_pending",None):
+        try:base=r3_shape_from_params(self.params)
+        except Exception:base=getattr(self,"r7_anchor_shape",None)
+        if base is None:
+            self.r7_message(u"Chưa có bộ tham số mốc hợp lệ để đổi L. Chỉnh tham số hoặc nạp lại mẫu trước.",True);return
+        self.r7_pending=dict(base=dict(base),document=int(sc.doc.RuntimeSerialNumber))
+    self.params.length=float(value)*float(self.params.units_per_meter)
+    self.preview_timer.Stop();self.r7_error_active=False
+    self.r6_clear_results(u"Đã đổi L; kết quả cũ không còn dùng cho hình mới.")
+    self.r3_clear_reports()
+    self.r7_message(u"L yêu cầu %.3f m — đang chờ ngừng kéo. Hình đang hiển thị chưa được cập nhật."%value)
+    self.status_label.Text=u"Đang chờ cập nhật chiều dài…"
+    self.r7_length_timer.Stop();self.r7_length_timer.Start()
+
+
+def r7_length_tick(self,sender=None,event=None):
+    self.r7_length_timer.Stop();self.r7_flush_length()
+
+
+def r7_flush_length(self):
+    pending=getattr(self,"r7_pending",None)
+    if not pending:return not bool(getattr(self,"r7_error_active",False))
+    if getattr(self,"r7_busy",False):return False
+    self.r7_length_timer.Stop()
+    if int(sc.doc.RuntimeSerialNumber)!=pending["document"]:
+        self.r7_cancel_pending();self.r7_error_active=True
+        self.r7_message(u"Đã đổi tài liệu; hủy yêu cầu chiều dài của tài liệu trước. Nạp lại mẫu hoặc nhập lại tham số cho tài liệu mới.",True);return False
+    self.r7_busy=True
+    try:
+        requested=r7_raw_shape(self.params)
+        q,changes=r7_resize_shape(pending["base"],requested,r7_options(self.params),True)
+        selected=dict((k,getattr(self.params,k,None)) for k in ["planing_r6_active_band","planing_r5_active_strake","planing_r5_show_bulwark"])
+        self.params=r3_params_from_shape(q,self.params)
+        for key,value in selected.items():
+            if value is not None:setattr(self.params,key,value)
+        self.r7_pending=None;self.r7_error_active=False;self.r7_anchor_shape=dict(q)
+        self.r7_last_resize_changes=copy.deepcopy(changes)
+        previous=self.updating_controls;self.updating_controls=True
+        try:self.refresh_all_controls()
+        finally:self.updating_controls=previous
+        self.r4_after_change("length");self.r3_clear_reports()
+        self.update_survey_base_summary();self.update_hydro_base_summary();self.update_linesplan_base_summary()
+        labels=dict((f[0],f[2]) for f in R4_FIELDS)
+        text=[u"L %.3f → %.3f m. Giữ B %.4f m; H %.4f m; alpha %.3f°."%(pending["base"]["length_m"],q["length_m"],q["beam_m"],q["depth_m"],q["rake_deg"])]
+        if not changes:text.append(u"Không tự đổi tham số phụ thuộc.")
+        for c in changes:
+            text.append(u"%s: %.6g → %.6g%s"%(labels.get(c["key"],c["key"]),c["old"],c["new"],u" (suy ra)" if c["role"]=="derived" else u""))
+        text.append(u"QA đường đạt. Hình đang hiển thị chỉ được thay sau khi dựng mới thành công; chưa nghiệm thu kín vỏ.")
+        self.r7_message(u"\n".join(text));self.status_label.Text=u"Đã cập nhật tham số L; nhấn Dựng đường / Dựng vỏ hoặc bật xem trước."
+        self.schedule_live_preview();return True
+    except Exception as error:
+        self.r7_pending=None;self.r7_error_active=True;self.preview_timer.Stop()
+        self.r7_message(u"L %.3f m chưa được tạo: %s\nGiữ hình đã dựng trước đó. Bỏ khóa phù hợp hoặc chỉnh bộ tham số; các ô đang nhập chưa đại diện cho hình cũ."%(float(self.params.length)/float(self.params.units_per_meter),TEXT_TYPE(error)),True)
+        return False
+    finally:self.r7_busy=False
+
+
+def r7_control_changed(self,key,slider=False):
+    if self.updating_controls:return
+    if not r3_is_planing(self.params):
+        return self.r3_original_slider_changed(key) if slider else self.r3_original_numeric_changed(key)
+    try:
+        if getattr(self,"r3_operation_busy",0):
+            self.refresh_parameter_control(key);self.status_label.Text=u"Đang dựng hoặc tính toán; đổi tham số sau khi tác vụ kết thúc.";return
+        controls=self.parameter_controls[key];spec=controls["spec"]
+        value=self.slider_to_display_value(spec,controls["slider"].Value) if slider else float(controls["numeric"].Value)
+        if key!="length" and getattr(self,"r7_pending",None):self.r7_flush_length()
+        previous=self.updating_controls;self.updating_controls=True
+        try:
+            controls["numeric"].Value=value;controls["slider"].Value=self.display_value_to_slider(spec,value)
+        finally:self.updating_controls=previous
+        if key=="length":self.r7_queue_length(value);return
+        self.r7_error_active=False
+        self.set_parameter_from_display(spec,value)
+        self.r4_after_change(key)
+        self.update_survey_base_summary();self.update_hydro_base_summary();self.update_linesplan_base_summary()
+        try:self.r7_anchor_shape=r3_shape_from_params(self.params)
+        except Exception as error:self.r7_message(u"Tham số hiện tại chưa tương thích: %s"%TEXT_TYPE(error),True)
+        self.schedule_live_preview()
+    except Exception as error:
+        self.updating_controls=False
+        self.r7_message(u"Chưa cập nhật được tham số: %s"%TEXT_TYPE(error),True)
+
+
+def r3_on_numeric_changed(self,key):return self.r7_control_changed(key,False)
+
+
+def r3_on_slider_changed(self,key):return self.r7_control_changed(key,True)
+
+
+def r4_parameter_summary(params):
+    try:return r7_old_parameter_summary(params)
+    except Exception as error:
+        return u"Planing | L %.3f m | Bộ tham số chưa dựng được: %s"%(float(params.length)/float(params.units_per_meter),TEXT_TYPE(error))
+
+
+def r3_check_resistance_type(self):
+    if r3_is_planing(self.params) and not self.r7_flush_length():raise ValueError(self.r7_resize_message)
+    return r7_old_check_type(self)
+
+
+def r5_apply_shape(self,q,mission_fields=None):
+    self.r7_cancel_pending();r7_old_apply_shape(self,q,mission_fields);self.r7_reset_resize_state()
+
+
+def r3_set_hull_type(self,hull_type,reset=False):
+    pending=getattr(self,"r7_pending",None)
+    if r3_is_planing(self.params) and (pending or getattr(self,"r7_error_active",False)):
+        anchor=(pending or {}).get("base") or getattr(self,"r7_anchor_shape",None)
+        if anchor is not None:self.params=r3_params_from_shape(anchor,self.params)
+    self.r7_cancel_pending();r7_old_set_type(self,hull_type,reset);self.r7_reset_resize_state()
+
+
+def r3_reset_document(self):
+    pending=getattr(self,"r7_pending",None)
+    if pending and r3_is_planing(self.params):self.params=r3_params_from_shape(pending["base"],self.params)
+    self.r7_cancel_pending();r7_old_reset_document(self);self.r7_anchor_shape=None
+
+
+def r3_on_closed(self,sender=None,event=None):
+    self.r7_cancel_pending();r7_old_closed(self,sender,event)
+
+
+def r7_guard_action(fn):
+    def action(self,*args,**kwargs):
+        if r3_is_planing(self.params) and not self.r7_flush_length():return None
+        return fn(self,*args,**kwargs)
+    return action
+
+
+def r7_create_preview(self):
+    if not r3_is_planing(self.params):return r7_old_create_preview(self)
+    if not self.r7_flush_length():return
+    diag_status,diag_items=v20_parameter_diagnostics(self.params)
+    self.diagnostic_label.Text=v20_format_diagnostics(diag_status,diag_items)
+    if diag_status=="INVALID":self.status_label.Text=u"Chưa dựng Preview: tham số chưa hợp lệ; giữ hình trước.";return
+    before_ids=all_document_object_ids();old_ids=list(sc.sticky.get(PREVIEW_STICKY_KEY,[]) or [])
+    self.status_label.Text=u"Đang dựng hình xem trước mới…"
+    try:
+        # Old preview remains until the new geometry and document objects all
+        # exist. None avoids replacing the sticky source before successful build.
+        result=generate_hull(self.build_preview_params(),sticky_key=None,clear_sticky=False)
+        new_ids=list(result.get("object_ids",[]))
+        if not new_ids:raise ValueError(u"Không có đối tượng hình học mới.")
+        self.hide_mode1_background(include_final=True)
+        sc.sticky[PREVIEW_STICKY_KEY]=new_ids;delete_object_ids(old_ids)
+        self.status_label.Text=u"Đã cập nhật hình xem trước; L %.3f m."%(float(self.params.length)/float(self.params.units_per_meter))
+    except Exception as error:
+        delete_document_objects_created_since(before_ids)
+        sc.sticky[PREVIEW_STICKY_KEY]=old_ids
+        self.status_label.Text=u"Không dựng được Preview mới: %s. Giữ hình trước; hình cũ chưa đại diện cho các ô đang nhập."%TEXT_TYPE(error)
+
+
+# -*- coding: utf-8 -*-
+def r7_build_preview_params(self):
+    p=r7_old_preview_params(self)
+    if r3_is_planing(p):
+        p.planing_r7_light_preview=True;p.create_hull_surfaces=False;p.show_body_stations=False;p.show_design_points=False
+        p.export_parameter_table=False;p.export_station_table=False
+    return p
+
+
+def r3_apply_control_state(self):
+    r7_old_control_state(self)
+    if hasattr(self,"live_preview_check"):
+        self.live_preview_check.Text=u"Xem trước tự động (đường)" if r3_is_planing(self.params) else u"Xem trước tự động"
+
+
+def r3_generate_hull(params,transform=None,group_name=None,sticky_key=None,clear_sticky=False,register_linesplan_sources=False):
+    if not getattr(params,"planing_r7_light_preview",False):
+        return r7_old_generate_hull(params,transform,group_name,sticky_key,clear_sticky,register_linesplan_sources)
+    previous=globals().get("PARAMS")
+    try:return r7_generate_line_preview(params,transform,group_name,sticky_key,clear_sticky,register_linesplan_sources)
+    finally:
+        if previous is not None:apply_parameter_bindings(previous)
+        else:globals()["PARAMS"]=None
+
+
+def r7_generate_line_preview(params,transform=None,group_name=None,sticky_key=None,clear_sticky=False,register_linesplan_sources=False):
+    global CURRENT_CREATED_IDS
+    ensure_document_units_match_parameters(params,u"xem trước đường Planing");apply_parameter_bindings(params)
+    q=r3_shape_from_params(params);d=r3_rail_data(q);u=float(params.units_per_meter);baseline=float(params.baseline_z)
+    CURRENT_CREATED_IDS=[];records=[];all_lines=[];transom_ids=[]
+    def add(label,curve,layer,kind):
+        if transform is not None:curve.Transform(transform)
+        oid=add_curve_on_layer(curve,layer)
+        if oid is None:return
+        all_lines.append(oid)
+        records.append(dict(label=label,kind=kind,all_ids=[oid],profile_ids=[oid],plan_ids=[oid],body_ids=[oid]))
+        return oid
+    add("Keel",r3_master_curve(d,u,baseline),hull_feature_layer_for_label("Keel"),"Keel")
+    for name,cps,knots in d["feature_rails"]:
+        for side in ([1] if params.create_half_model else [1,-1]):
+            add(name,r3_curve([(x,side*y,z) for x,y,z in cps],knots,u,baseline),hull_feature_layer_for_label(name),"Sheer" if name=="Sheer" else "Chine")
+    # Characteristic circular corners and transverse aft returns are inexpensive
+    # curves. No panel net, Brep, Join, station cut, CSV, or hydro source is built.
+    for name,cps in d["rails"]:
+        r=d["rail_radii"][name];x,y,z=cps[0];layer=hull_feature_layer_for_label("Keel" if name=="KeelEdge" else name)
+        for side in ([1] if params.create_half_model else [1,-1]):
+            if r>1e-10:
+                arc=[(x,side*y,z),(x-r,side*y,z),(x-r,side*(y-r),z)]
+                oid=add(name,r3_curve(arc,[0.,0.,1.,1.],u,baseline,[1.,math.sqrt(.5),1.]),layer,"Transom")
+                if oid is not None:transom_ids.append(oid)
+            if y-r>1e-10:
+                c=rg.LineCurve(rg.Point3d((x-r)*u,side*(y-r)*u,z*u+baseline),rg.Point3d((x-r)*u,0.,z*u+baseline))
+                oid=add(name,c,layer,"Transom")
+                if oid is not None:transom_ids.append(oid)
+    if q["bulwark_enabled"] and getattr(params,"planing_r5_show_bulwark",True):
+        unused,curves=r5_bulwark_geometry(d)
+        for name,cps,knots,weights in curves:
+            if params.create_half_model and name.endswith("-1"):continue
+            add(name,r3_curve(cps,knots,u,baseline,weights),LAYER_HULL_LINES_ROOT+u"::Bulwark","Bulwark")
+    ids=list(CURRENT_CREATED_IDS)
+    for oid in ids:
+        obj=sc.doc.Objects.FindId(oid)
+        if obj is not None:
+            at=obj.Attributes.Duplicate();at.SetUserString("MODEL112_VERSION",R3_VERSION);at.SetUserString("MODEL112_HULL_TYPE","planing")
+            at.SetUserString("MODEL112_ROLE","light_line_preview");sc.doc.Objects.ModifyAttributes(oid,at,True)
+    if sticky_key is not None:sc.sticky[sticky_key]=list(ids)
+    sc.doc.Views.Redraw()
+    return dict(object_ids=ids,station_records=[],surface_report=["FIX4 light line preview; no surfaces or hydro source"],hull_breps=[],
+        joined_hull_breps=None,linesplan_brep_count=0,hull_line_data=dict(records=records,all_ids=all_lines),
+        transom_frame_ids=transom_ids,export_paths=[],hull_type="planing")
+
+
 class Model112Form(forms.Form):
     def __init__(self):
         forms.Form.__init__(self)
 
         # IronPython không truyền ổn định object Python tùy chỉnh qua constructor .NET Eto.
         # Vì vậy Form dùng constructor không tham số rồi sao chép bộ tham số dùng chung vào self.params.
-        self.params = copy.deepcopy(PARAMS)
+        self.params = r3_default_params(sc.sticky.get(R3_HULL_TYPE_KEY,"vessel"))
+        self.r3_profiles = {}
+        self.r3_type_caches = {}
+        self.r3_code_version = R3_VERSION
         self.parameter_specs = (
             build_ui_parameter_specs(
                 self.params
@@ -20259,6 +24429,7 @@ class Model112Form(forms.Form):
         self.status_label = forms.Label(
             Text=u"Sẵn sàng"
         )
+        self.status_label.Wrap = forms.WrapMode.Word
         self.diagnostic_label = forms.Label(
             Text=u"[VALID] Chưa có kiểm tra mới."
         )
@@ -20267,6 +24438,7 @@ class Model112Form(forms.Form):
         self.Content = self.build_content()
 
         self.Closed += self.on_closed
+        self.Closed += self.r3_on_closed
 
         if (
             self.params.create_half_model and
@@ -20275,6 +24447,9 @@ class Model112Form(forms.Form):
             self.hide_mode1_background(include_final=False)
 
         self.apply_link_profile_state()
+        self.r3_apply_control_state()
+        self.r3_res_type_label.Text = (u"Planing Hull: Savitsky, cùng tải và trọng tâm, hình học lấy từ mode 1."
+            if r3_is_planing(self.params) else u"Vessel: khảo sát hình học/thủy tĩnh; Savitsky chỉ dùng cho Planing Hull.")
 
 
     def load_parameters(self, params):
@@ -20320,6 +24495,15 @@ class Model112Form(forms.Form):
 
         root.AddRow(title_label)
         root.AddRow(self.document_summary_label)
+        self.hull_type_dropdown = forms.DropDown()
+        self.hull_type_dropdown.DataStore = [u"Vessel / Fishing", u"Planing Hull"]
+        self.hull_type_dropdown.SelectedIndex = 1 if r3_is_planing(self.params) else 0
+        self.hull_type_dropdown.Width = 230
+        self.hull_type_dropdown.SelectedIndexChanged += self.r3_on_hull_type_changed
+        hull_type_row = forms.DynamicLayout()
+        hull_type_row.Spacing = drawing.Size(8,0)
+        hull_type_row.AddRow(forms.Label(Text=u"Loại tàu"),self.hull_type_dropdown,None)
+        root.AddRow(hull_type_row)
 
         # ------------------------------------------------------------------
         # TRANG 1 - TẠO VỎ TÀU.
@@ -20331,7 +24515,7 @@ class Model112Form(forms.Form):
 
         self.tab_control = forms.TabControl()
 
-        group_order = [
+        group_order = R4_GROUPS if r3_is_planing(self.params) else [
             ("Dimensions", u"Kích thước"),
             ("Research", u"Tham số khảo sát"),
             ("Chine and Sheer", u"Đường gãy & mép boong"),
@@ -20349,7 +24533,7 @@ class Model112Form(forms.Form):
             )
 
         display_page = forms.TabPage(
-            Text=u"Hiển thị"
+            Text=u"Hiển thị & xuất"
         )
         display_page.Content = (
             self.build_display_page()
@@ -20358,6 +24542,7 @@ class Model112Form(forms.Form):
             display_page
         )
 
+        self.mode1_layout.AddRow(self.r4_build_tools())
         self.mode1_layout.Add(
             self.tab_control,
             yscale=True
@@ -20402,7 +24587,7 @@ class Model112Form(forms.Form):
         page_hydro.Content = self.mode3_layout
 
         page_survey = forms.TabPage(
-            Text=u"4. KHẢO SÁT MẪU β × α"
+            Text=u"4. KHẢO SÁT THÂN TÀU"
         )
         page_survey.Content = self.mode2_layout
 
@@ -20483,7 +24668,17 @@ class Model112Form(forms.Form):
             )
             layout.AddRow(None)
 
-        if group_name == "Research":
+        if group_name == "Bands" and r3_is_planing(self.params):
+            self.r6_build_bands(layout)
+        if group_name == "Lifting" and r3_is_planing(self.params):
+            self.r6_build_lifting(layout)
+        if group_name == "Advanced" and r3_is_planing(self.params):
+            self.r5_build_bulwark_options(layout)
+        if group_name == "Method" and r3_is_planing(self.params):
+            self.r5_build_qa(layout)
+        if group_name == "Chine and Sheer" and r3_is_planing(self.params):
+            self.r4_build_beta_link(layout)
+        if group_name == "Research" and not r3_is_planing(self.params):
             layout.AddRow(
                 self.link_profile_check
             )
@@ -20497,7 +24692,14 @@ class Model112Form(forms.Form):
             if spec.group == group_name
         ]
 
+        previous_section = None
         for spec in matching_specs:
+            section=getattr(spec,"section",None)
+            if section and section != previous_section:
+                heading=forms.Label(Text=section)
+                heading.Font=drawing.Font(heading.Font.Family,10,drawing.FontStyle.Bold)
+                layout.AddRow(heading)
+                previous_section=section
             layout.AddRow(
                 self.build_parameter_row(
                     spec
@@ -20508,10 +24710,11 @@ class Model112Form(forms.Form):
             None
         )
 
-        guidance_text = PARAMETER_GUIDANCE_TEXT.get(
-            group_name,
-            u""
-        )
+        if group_name == "Dimensions" and r3_is_planing(self.params):
+            self.r7_build_resize(layout)
+
+        guidance_text = (R3_GUIDANCE.get(group_name,u"") if r3_is_planing(self.params)
+                         else PARAMETER_GUIDANCE_TEXT.get(group_name,u""))
 
         if guidance_text:
             layout.Add(
@@ -20538,7 +24741,7 @@ class Model112Form(forms.Form):
         label = forms.Label(
             Text=spec.label
         )
-        label.Width = 205
+        label.Width = 300 if r3_is_planing(self.params) else 205
         label.ToolTip = spec.tooltip
 
         numeric = forms.NumericStepper()
@@ -20553,7 +24756,7 @@ class Model112Form(forms.Form):
         numeric.ToolTip = spec.tooltip
 
         slider = forms.Slider()
-        slider.Width = 330
+        slider.Width = 270 if r3_is_planing(self.params) else 330
         slider.MinValue = 0
         slider.MaxValue = self.get_slider_max(
             spec
@@ -20811,6 +25014,8 @@ class Model112Form(forms.Form):
             layout.AddRow(section_label)
 
             for control in controls:
+                if r3_is_planing(self.params) and control is self.show_bow_sections_check:
+                    continue
                 control.CheckedChanged += (
                     self.on_display_changed
                 )
@@ -20827,7 +25032,7 @@ class Model112Form(forms.Form):
         layout.Add(
             build_guidance_panel(
                 u"HƯỚNG DẪN HIỂN THỊ VÀ ĐẦU RA",
-                DISPLAY_GUIDANCE_TEXT,
+                (u"Planing R5: Keel là master keel-stem; Chine và Sheer là đường chuẩn. Sườn chỉ dùng xem và xuất bảng. T là mớn tĩnh. Giữ mặt rời để kiểm tra hoặc Join; kín vỏ cần boong và transom. Không có bow fairing hay dải keel trong nhánh Planing." if r3_is_planing(self.params) else DISPLAY_GUIDANCE_TEXT),
                 280
             )
         )
@@ -20854,7 +25059,7 @@ class Model112Form(forms.Form):
         layout.Spacing = drawing.Size(8, 8)
 
         heading = forms.Label(
-            Text=u"CHẾ ĐỘ 4 - KHẢO SÁT MẪU TỰ ĐỘNG"
+            Text=u"CHẾ ĐỘ 4 - KHẢO SÁT THÂN TÀU"
         )
         heading.Font = drawing.Font(
             heading.Font.Family,
@@ -22007,6 +26212,9 @@ class Model112Form(forms.Form):
             ),
             half_text
         )
+
+        if r3_is_planing(self.params) and hasattr(self,"linesplan_base_summary"):
+            self.linesplan_base_summary.Text = r4_parameter_summary(self.params)
 
 
     def update_linesplan_spacing_defaults(self):
@@ -23174,6 +27382,9 @@ class Model112Form(forms.Form):
             if bool(self.hydro_use_design_draft.Checked):
                 self.hydro_draft_input.Value = self.params.draft / units
 
+        if r3_is_planing(self.params) and hasattr(self,"hydro_base_summary"):
+            self.hydro_base_summary.Text = r4_parameter_summary(self.params)
+
 
     def on_hydro_draft_mode_changed(self, sender, event):
         use_design = bool(self.hydro_use_design_draft.Checked)
@@ -23612,7 +27823,7 @@ class Model112Form(forms.Form):
             self.update_survey_base_summary()
             self.update_survey_summary()
             self.status_label.Text = (
-                u"Trang 4 - Khảo sát mẫu β × α"
+                u"Trang 4 - Khảo sát thân tàu"
             )
 
 
@@ -23740,6 +27951,9 @@ class Model112Form(forms.Form):
                 pass
 
             self.update_survey_hydro_current_state()
+
+        if r3_is_planing(self.params) and hasattr(self,"survey_base_summary"):
+            self.survey_base_summary.Text = r4_parameter_summary(self.params)
 
 
     def get_survey_beta_values(self):
@@ -25009,11 +29223,11 @@ class Model112Form(forms.Form):
             )
             self.restore_preview_background()
             self.status_label.Text = (
-                u"Tạo hình xem trước thất bại"
+                (u"Không tạo được đường/mặt: %s" % TEXT_TYPE(error) if r3_is_planing(self.params) else u"Tạo hình xem trước thất bại")
             )
             Rhino.RhinoApp.WriteLine(
                 "Model 112 preview error: %s" %
-                str(error)
+                (traceback.format_exc() if r3_is_planing(self.params) else str(error))
             )
 
 
@@ -25112,11 +29326,11 @@ class Model112Form(forms.Form):
             )
             self.restore_preview_background()
             self.status_label.Text = (
-                u"Tạo vỏ tàu thất bại"
+                (u"Không tạo được vỏ: %s" % TEXT_TYPE(error) if r3_is_planing(self.params) else u"Tạo vỏ tàu thất bại")
             )
             Rhino.RhinoApp.WriteLine(
                 "Model 112 generation error: %s" %
-                str(error)
+                (traceback.format_exc() if r3_is_planing(self.params) else str(error))
             )
 
 
@@ -25671,6 +29885,1068 @@ class Model112Form(forms.Form):
             ]
 
 
+# =============================================================================
+# MODULE R6: PLANING OFFSETS, LOAD / STABILITY, RESISTANCE AND MOTION DATA
+# =============================================================================
+# -*- coding: utf-8 -*-
+# MODEL112 V21-R6: shared analysis, independent of CPython-only packages.
+V6_VERSION = "V22"
+V6_HYDRO_EXTRA_FIELDS = (
+    ("LCG_input_m", "lcg_input_m"), ("KG_input_m", "kg_input_m"),
+    ("GMt_m", "gmt_m"), ("GML_m", "gml_m"),
+    ("LCG_minus_LCB_m", "lcg_minus_lcb_m"),
+    ("TPC_t_per_cm", "tpc_t_cm"), ("MCT1cm_t_m", "mct1cm_tm"),
+    ("I_transverse_m4", "it_wp_m4"), ("I_longitudinal_m4", "il_wp_m4")
+)
+
+
+def v6_feature_title(label):
+    if label == "Keel": return u"Keel / sống đáy và sống mũi"
+    if label == "Chine_01_Lower": return u"Dải chine 1 - mép trong / chine chính"
+    if label == "Sheer": return u"Sheer / mép boong"
+    parts = label.split("_")
+    if len(parts) == 4 and parts[0] == "Chine" and parts[1] in ("Band", "Strake"):
+        what = u"Dải chine" if parts[1] == "Band" else u"Gân nâng đáy"
+        edge = u"mép trong" if parts[3] == "Inner" else u"mép ngoài"
+        return u"%s %d - %s" % (what, int(parts[2]), edge)
+    return TEXT_TYPE(label)
+
+
+def v6_feature_catalog(params, source_data=None):
+    """Use the actual registered rails, never the Vessel knuckle-count formula."""
+    if not r3_is_planing(params):
+        labels = build_hull_feature_level_labels(int(params.total_knuckle_count_per_side))
+        if float(getattr(params, "keel_width", 0.0)) <= max(1e-9, .00001 * params.units_per_meter):
+            labels = [x for x in labels if x != "Keel"]
+        return [(x, TEXT_TYPE(x)) for x in labels]
+    records = list((source_data or {}).get("hull_line_records", []))
+    if records:
+        labels = [TEXT_TYPE(r.get("label", "")) for r in records
+                  if r.get("kind") != "Transom" and r.get("label")]
+    else:
+        data = r3_rail_data(r3_shape_from_params(params))
+        labels = ["Keel"] + [r[0] for r in data["feature_rails"]]
+    out, seen = [], set()
+    for label in labels:
+        if label in seen or label == "KeelEdge": continue
+        seen.add(label); out.append((label, v6_feature_title(label)))
+    return out
+
+
+def v6_optional_number(value, label, minimum=None, maximum=None):
+    if value is None or TEXT_TYPE(value).strip() == "": return None
+    return p112_number(TEXT_TYPE(value).strip().replace(",", "."), label, minimum, maximum)
+
+
+def v6_enrich_hydro(result, params):
+    """LCG/KG are declared load data. Never infer them from hull volume."""
+    r = dict(result)
+    load = getattr(params, "v6_load_inputs", {}) or {}
+    L = float(params.length) / float(params.units_per_meter)
+    lcg = v6_optional_number(load.get("lcg_m"), u"LCG từ X=0", 0.0, L)
+    kg = v6_optional_number(load.get("kg_m"), u"KG từ baseline", 0.0)
+    r.update(lcg_input_m=lcg, kg_input_m=kg, load_data_source=load.get("source", "not_supplied"))
+    for key in ("gmt_m", "gml_m", "lcg_minus_lcb_m", "tpc_t_cm", "mct1cm_tm", "it_wp_m4", "il_wp_m4"):
+        r[key] = None
+    if r.get("status") == "INVALID" or float(r.get("volume_m3", 0.0)) <= 1e-12: return r
+    V, rho, A = r["volume_m3"], r["density_t_m3"], r["awp_m2"]
+    r["tpc_t_cm"] = rho * A * .01
+    r["it_wp_m4"] = r["bmt_m"] * V
+    r["il_wp_m4"] = r["bml_m"] * V
+    if lcg is not None: r["lcg_minus_lcb_m"] = lcg - r["lcb_m"]
+    if kg is not None:
+        r["gmt_m"], r["gml_m"] = r["kmt_m"] - kg, r["kml_m"] - kg
+        if r.get("lwl_m", 0.0) > 0.0:
+            # Small-angle trim increment over LWL. No free-surface correction is implied.
+            r["mct1cm_tm"] = r["displacement_t"] * r["gml_m"] / (100.0 * r["lwl_m"])
+    r["load_equilibrium_solved"] = False
+    r["stability_basis"] = "initial_static_no_free_surface_correction"
+    r["mct_length_basis"] = "LWL"
+    return r
+
+
+def v6_numeric_table(headers, keys, results):
+    rows = []
+    for r in results:
+        row = []
+        for key in keys:
+            v = r.get(key)
+            if (r.get("status") == "INVALID" and key != "draft_m") or v is None or not is_finite_number(v):
+                row.append(u"--")
+            else: row.append((u"%.4f" if key in ("cb", "cwp", "tpc_t_cm") else u"%.3f") % float(v))
+        rows.append(row)
+    widths = model112_table_column_widths(headers, rows)
+    rule = model112_table_separator(widths)
+    return u"\n".join([model112_table_text_row(headers, widths, header=True), rule] +
+                      [model112_table_text_row(row, widths) for row in rows] + [rule])
+
+
+def v6_format_hydro_table(results):
+    if not results: return u"Chưa có dữ liệu thủy tĩnh."
+    groups = [
+        (u"THỂ TÍCH VÀ ĐƯỜNG NƯỚC", [u"T(m)",u"V(m3)",u"Delta(t)",u"LWL(m)",u"BWL(m)",u"LCB(m)",u"KB(m)",u"Awp(m2)",u"S(m2)"],
+         ["draft_m","volume_m3","displacement_t","lwl_m","bwl_m","lcb_m","kb_m","awp_m2","wetted_m2"]),
+        (u"TẢI KHAI BÁO VÀ ỔN ĐỊNH BAN ĐẦU",[u"T(m)",u"LCG(m)",u"KG(m)",u"KMt(m)",u"GMt(m)",u"BML(m)",u"KML(m)",u"GML(m)",u"LCG-LCB(m)"],
+         ["draft_m","lcg_input_m","kg_input_m","kmt_m","gmt_m","bml_m","kml_m","gml_m","lcg_minus_lcb_m"]),
+        (u"HỆ SỐ VÀ ĐẠI LƯỢNG BỔ SUNG",[u"T(m)",u"Cb(WL)",u"Cwp",u"LCF(m)",u"BMt(m)",u"TPC(t/cm)",u"MCT1cm(tm)",u"It(m4)",u"IL(m4)"],
+         ["draft_m","cb","cwp","lcf_m","bmt_m","tpc_t_cm","mct1cm_tm","it_wp_m4","il_wp_m4"])
+    ]
+    parts = [u"%s\n%s" % (title, v6_numeric_table(headers, keys, results)) for title, headers, keys in groups]
+    parts.append(u"--: chưa có số liệu. LCG/KG do người dùng khai báo. GM tĩnh chưa hiệu chỉnh mặt thoáng.\n"
+                 u"LCG-LCB là chênh lệch tại mớn đang xét, không phải nghiệm cân bằng chúi. MCT1cm dùng LWL.")
+    return u"\n\n".join(parts)
+
+
+def v6_result_view(case):
+    curve = case.get("curve", [])
+    design = case.get("mission", {}).get("design_speed_kn")
+    r = next((x for x in curve if abs(x.get("speed_kn", -999) - (design or 0.0)) < 1e-8), {})
+    numerical = all(r.get(k) is not None and is_finite_number(r[k]) for k in ("R_N", "PE_kW", "trim_deg"))
+    only = case.get("status") == "FORMULA_ONLY"
+    in_scope = bool(curve) and all(x.get("status") == "OK" for x in curve)
+    if not numerical: state = u"Chưa có nghiệm; xem lý do bên dưới."
+    elif not in_scope: state = u"THAM KHẢO NGOÀI MIỀN - không dùng xếp hạng"
+    elif only: state = u"KIỂM TRA CÔNG THỨC - chưa kiểm tra vỏ kín / thủy tĩnh"
+    elif case.get("rank"): state = u"ĐỦ ĐIỀU KIỆN SO SÁNH - hạng %s" % case["rank"]
+    else: state = u"Có nghiệm sức cản; chưa đạt điều kiện tải / ổn định để xếp hạng."
+    return dict(result=r, numerical=numerical, in_scope=in_scope, formula_only=only,
+                ranked=bool(case.get("rank")), state=state,
+                role=u"R tham khảo" if not in_scope else u"R tính toán")
+
+
+def v6_resistance(shape, mission, speed_kn):
+    # UI and hydrostatics use X=0 and baseline. Savitsky's force levers use
+    # the local keel/transom origin. The prismatic reference has zero offset.
+    q = r3_validate_shape(shape)
+    x0 = r7_shape_origins(q)[0]
+    z0 = q["depth_m"] * q["stern_height_ratio"]
+    local = dict(mission)
+    local["lcg_m"] = mission["lcg_m"] - x0
+    local["kg_m"] = mission["kg_m"] - z0
+    local["thrust_height_m"] = mission.get("thrust_height_m", mission["kg_m"]) - z0
+    if local["lcg_m"] <= 0.:
+        return dict(speed_kn=speed_kn,status="OUT_OF_SCOPE",reason=u"LCG không nằm trước gốc keel-transom; chưa có nghiệm Savitsky dùng được.")
+    out = v6_old_resistance(q,local,speed_kn)
+    out["cg_input_reference"] = "X0_and_baseline"
+    out["savitsky_cg_reference"] = "local_keel_transom"
+    out["keel_origin_offset_m"] = [x0,z0]
+    return out
+
+
+def v6_parse_motion_csv(text):
+    """Trace at CG, SI units. Optional az is world-Z inertial, gravity removed."""
+    import csv
+    import sys
+    lines = [line for line in text.lstrip(u"\ufeff").splitlines() if line.strip()]
+    if not lines: raise ValueError(u"CSV chuyển động rỗng.")
+    if len(lines) > 100001: raise ValueError(u"CSV vượt 100.000 mẫu. Chia nhỏ cùng khoảng thời gian phân tích.")
+    delimiter = ";" if lines[0].count(";") > lines[0].count(",") else ","
+    if sys.version_info[0] < 3: lines = [line.encode("utf-8") for line in lines]
+    rows = list(csv.reader(lines, delimiter=delimiter))
+    if sys.version_info[0] < 3: rows = [[c.decode("utf-8") for c in row] for row in rows]
+    headers = [x.strip() for x in rows[0]]
+    if len(set(headers)) != len(headers): raise ValueError(u"CSV có tên cột trùng nhau.")
+    required = ["time_s", "heave_m", "pitch_deg"]
+    if any(k not in headers for k in required): raise ValueError(u"CSV cần time_s,heave_m,pitch_deg. Heave tại CG, pitch dương nâng mũi.")
+    keys = required + (["az_cg_m_s2"] if "az_cg_m_s2" in headers else [])
+    indices = [headers.index(k) for k in keys]
+    out = []
+    for ordinal, row in enumerate(rows[1:], 2):
+        if len(row) != len(headers): raise ValueError(u"Dòng %d không đủ/không đúng số cột." % ordinal)
+        values = dict((key, p112_number(row[i].strip(), u"%s tại dòng %d" % (key, ordinal))) for key, i in zip(keys, indices))
+        if out and values["time_s"] <= out[-1]["time_s"]: raise ValueError(u"Thời gian phải tăng nghiêm ngặt; lỗi dòng %d." % ordinal)
+        if abs(values["pitch_deg"]) > 80.: raise ValueError(u"Pitch vượt 80 độ; kiểm tra đơn vị hoặc hệ trục.")
+        out.append(values)
+    if len(out) < 7: raise ValueError(u"Cần ít nhất 7 mẫu chuyển động; mẫu trống không phải kết quả đo.")
+    return out
+
+
+def v6_motion_metadata(shape, mission, fields):
+    q = r3_validate_shape(shape)
+    L = q["length_m"]
+    source = TEXT_TYPE(fields.get("source", "")).strip()
+    if not source: raise ValueError(u"Nhập nguồn số liệu chuyển động: mã thí nghiệm hoặc tên bộ giải/ca CFD.")
+    meta = dict(case_id=TEXT_TYPE(fields.get("case_id", "")).strip(), source=source,
+                source_kind=TEXT_TYPE(fields.get("source_kind", "declared")),
+                mass_kg=p112_number(mission["mass_kg"], u"khối lượng", 1.),
+                lcg_m=p112_number(mission["lcg_m"], u"LCG", 0., L),
+                kg_m=p112_number(mission["kg_m"], u"KG", 0.),
+                speed_kn=p112_number(fields.get("speed_kn", mission.get("design_speed_kn")), u"tốc độ", 0., 150.),
+                hs_m=p112_number(fields.get("hs_m"), u"Hs (m)", 0., 20.),
+                tp_s=p112_number(fields.get("tp_s"), u"Tp (s)", .05, 100.),
+                heading_deg=p112_number(fields.get("heading_deg", 0.), u"hướng sóng (0=đối đầu)", 0., 180.),
+                wave_id=TEXT_TYPE(fields.get("wave_id", "")).strip(),
+                pitch_radius_m=v6_optional_number(fields.get("pitch_radius_m"), u"Bán kính quán tính pitch (m)", .001, L),
+                seat_x_m=p112_number(fields.get("seat_x_m"), u"X ghế từ X=0", 0., L),
+                seat_z_m=v6_optional_number(fields.get("seat_z_m"), u"Z ghế từ baseline", 0.),
+                shape=dict(q), geometry_binding="user_declared_current_shape",
+                pitch_convention="absolute_bow_up_including_mean_trim", heave_reference="CG_world_Z",
+                acceleration_convention="inertial_world_Z_gravity_removed")
+    if not meta["case_id"]: raise ValueError(u"Nhập mã ca chuyển động.")
+    if meta["seat_z_m"] is None: meta["seat_z_m"] = meta["kg_m"]
+    meta["strake_count"] = q["strake_count"]
+    meta["widths_m"] = [q["strake%d_width_m" % i] for i in range(1, int(q["strake_count"]) + 1)]
+    family = dict(q)
+    for key in list(family):
+        if key in ("strake_count", "knuckle_count") or (key.startswith("strake") and key.endswith("_width_m")): family.pop(key)
+    meta["geometry_family"] = hashlib.sha256(json.dumps(family, sort_keys=True, allow_nan=False).encode("utf-8")).hexdigest()
+    meta["shape_signature"] = p112_payload_signature(q, mission)
+    return meta
+
+
+def v6_weighted_rms(times, values, remove_mean=False):
+    duration = times[-1] - times[0]
+    if duration <= 0.0: raise ValueError(u"Khoảng thời gian phân tích phải dương.")
+    def integral(v): return sum((times[i+1]-times[i])*(v[i]+v[i+1])*.5 for i in range(len(v)-1)) / duration
+    mean = integral(values) if remove_mean else 0.0
+    return math.sqrt(max(0., integral([(v-mean)**2 for v in values])))
+
+
+def v6_percentile(values, fraction):
+    a = sorted(values)
+    x = fraction*(len(a)-1); i = int(x); j = min(i+1, len(a)-1)
+    return a[i] + (a[j]-a[i])*(x-i)
+
+
+def v6_motion_metrics(trace, metadata):
+    """Rigid-body kinematics only, not a wave-response predictor or ISO comfort score."""
+    t = [r["time_s"] for r in trace]
+    dt = [t[i+1]-t[i] for i in range(len(t)-1)]
+    median_dt = v6_percentile(dt, .5)
+    if min(dt) <= 0. or max(abs(v/median_dt-1.) for v in dt) > .02:
+        raise ValueError(u"Bước thời gian lệch quá 2%. Nội suy dữ liệu về bước đều trước khi phân tích.")
+    dx = metadata["seat_x_m"] - metadata["lcg_m"]
+    dz = metadata["seat_z_m"] - metadata["kg_m"]
+    angle = [math.radians(r["pitch_deg"]) for r in trace]
+    rotation_z = [dx*math.sin(a) + dz*(math.cos(a)-1.) for a in angle]
+    def second(values, i):
+        h1, h2 = t[i]-t[i-1], t[i+1]-t[i]
+        return 2.*((values[i+1]-values[i])/h2-(values[i]-values[i-1])/h1)/(h1+h2)
+    heave = [r["heave_m"] for r in trace]
+    supplied = "az_cg_m_s2" in trace[0]
+    acc = [(trace[i]["az_cg_m_s2"] if supplied else second(heave, i)) + second(rotation_z, i)
+           for i in range(1, len(trace)-1)]
+    valid_t = t[1:-1]
+    az = v6_weighted_rms(valid_t, acc)
+    result = dict(metadata=copy.deepcopy(metadata), status="KINEMATIC_ONLY", n_samples=len(trace),
+                  start_time_s=t[0], end_time_s=t[-1],
+                  n_acceleration_samples=len(acc), duration_s=t[-1]-t[0],
+                  acceleration_duration_s=valid_t[-1]-valid_t[0], dt_s=median_dt,
+                  heave_rms_m=v6_weighted_rms(t, heave, True),
+                  pitch_rms_deg=v6_weighted_rms(t, [r["pitch_deg"] for r in trace], True),
+                  az_seat_rms_m_s2=az, az_seat_rms_g=az/P112_G,
+                  az_seat_peak_m_s2=max(abs(a) for a in acc),
+                  az_seat_p95_abs_m_s2=v6_percentile([abs(a) for a in acc], .95),
+                  acceleration_method="supplied_CG_plus_rigid_pitch" if supplied else "second_difference_heave_plus_rigid_pitch",
+                  model_dofs="heave_pitch_only", roll_surge_terms_included=False,
+                  comparison_metadata_complete=bool(metadata.get("wave_id")) and metadata.get("pitch_radius_m") is not None,
+                  frequency_weighted=False, iso_comfort_class=None,
+                  note=u"Gia tốc động học chưa trọng số tần số. Chưa kết luận say sóng, tiện nghi ISO hoặc ảnh hưởng nhân quả của gân.")
+    return result
+
+
+def v6_motion_comparable(a, b):
+    x, y = a["metadata"], b["metadata"]
+    if not a.get("comparison_metadata_complete") or not b.get("comparison_metadata_complete"): return False
+    if a["acceleration_method"] != b["acceleration_method"]: return False
+    keys = ["source", "source_kind", "geometry_family", "pitch_convention", "heave_reference", "wave_id"]
+    if any(x.get(k) != y.get(k) for k in keys): return False
+    counts = [int(x["strake_count"]), int(y["strake_count"])]
+    if counts[0] and counts[1] and counts[0] != counts[1]: return False
+    for k in ["mass_kg","lcg_m","kg_m","speed_kn","hs_m","tp_s","heading_deg","seat_x_m","seat_z_m","pitch_radius_m"]:
+        if abs(x[k]-y[k]) > 1e-6*max(1.,abs(x[k]),abs(y[k])): return False
+    for k in ["duration_s", "dt_s"]:
+        if abs(a[k]-b[k]) > .01*max(1e-9, a[k], b[k]): return False
+    if abs(a.get("start_time_s", 0.)-b.get("start_time_s", 0.)) > .5*min(a["dt_s"],b["dt_s"]): return False
+    return True
+
+
+def v6_compare_motion(cases):
+    out = copy.deepcopy(cases)
+    if not out: return out
+    base = out[0]
+    for c in out:
+        c["metric_rank"] = None; c["comparable_to_first"] = v6_motion_comparable(base, c)
+        c["rms_change_pct"] = None
+    eligible = sorted([c for c in out if c["comparable_to_first"]], key=lambda c:c["az_seat_rms_m_s2"])
+    for i, c in enumerate(eligible, 1):
+        c["metric_rank"] = i
+        if base["az_seat_rms_m_s2"] > 1e-9:
+            c["rms_change_pct"] = 100.*(base["az_seat_rms_m_s2"]-c["az_seat_rms_m_s2"])/base["az_seat_rms_m_s2"]
+    return out
+
+
+def v6_width_study(shape, mission, widths_m):
+    base = r3_validate_shape(shape)
+    if int(base["strake_count"]) < 1: raise ValueError(u"Bật ít nhất một gân nâng đáy ở Mode 1 trước khi khảo sát rộng gân.")
+    widths = sorted(set(p112_number(w, u"bề rộng gân (m)", 0., .4) for w in widths_m))
+    if not widths or len(widths) > 30: raise ValueError(u"Nhập từ 1 đến 30 mức rộng gân.")
+    result = []
+    for i, w in enumerate(widths):
+        q = dict(base)
+        if w == 0.: q["strake_count"] = 0
+        else:
+            for j in range(1, int(q["strake_count"])+1): q["strake%d_width_m" % j] = w
+        row = dict(case_id="W%03d" % i, requested_width_m=w,
+                   width_over_chine_beam=w/base["chine_beam_m"], mission=dict(mission),
+                   status="PENDING_WAVE_RESULT", reason="", shape=q)
+        try:
+            q = r3_validate_shape(q); r3_rail_data(q); row["shape"] = q
+        except Exception as error:
+            row["status"] = "INVALID_GEOMETRY"; row["reason"] = TEXT_TYPE(error)
+        result.append(row)
+    return result
+
+
+# -*- coding: utf-8 -*-
+def v6_refresh_coordinate_features(self):
+    if not hasattr(self, "coordinate_feature_dropdown"): return
+    old = None
+    try: old = self.coordinate_feature_options[int(self.coordinate_feature_dropdown.SelectedIndex)]
+    except Exception: pass
+    source = sc.sticky.get(LINESPLAN_DATA_STICKY_KEY, {})
+    if source.get("parameter_signature") != build_hull_parameter_signature(self.params): source = None
+    try: catalog = v6_feature_catalog(self.params, source)
+    except Exception as error:
+        catalog = []; self.v6_coordinate_notice = u"Cần bộ tham số dựng được đường: " + TEXT_TYPE(error)
+    self.coordinate_feature_options = [key for key, label in catalog]
+    self.coordinate_feature_dropdown.DataStore = [label for key, label in catalog]
+    self.coordinate_feature_dropdown.SelectedIndex = (self.coordinate_feature_options.index(old)
+        if old in self.coordinate_feature_options else 0 if catalog else -1)
+    if hasattr(self, "v6_coordinate_tools"): self.v6_coordinate_tools.Visible = r3_is_planing(self.params)
+    if catalog:
+        previous = list(self.coordinate_extra_columns)
+        self.coordinate_extra_columns = [x for x in previous if x.get("feature_label") in self.coordinate_feature_options]
+        removed = [x.get("name", "") for x in previous if x not in self.coordinate_extra_columns]
+        if removed:
+            self.v6_coordinate_notice = u"Đã bỏ cột của đường không còn tồn tại: " + u", ".join(removed)
+            self.coordinate_table_data = None
+
+
+def v6_coordinate_summary(self):
+    if not hasattr(self, "coordinate_extra_summary"): return
+    lines = []
+    if getattr(self, "v6_coordinate_notice", ""): lines.append(self.v6_coordinate_notice)
+    for item in self.coordinate_extra_columns:
+        lines.append(u"%s: %s, %s" % (item["name"], v6_feature_title(item["feature_label"]),
+                      u"nửa rộng |Y|" if item["axis"] == "Y" else u"cao Z-baseline"))
+    self.coordinate_extra_summary.Text = u"\n".join(lines) if lines else u"Chưa thêm cột đường đặc trưng. Bảng nền vẫn giữ ĐN/CD."
+
+
+def v6_add_coordinate_column(self, sender=None, event=None):
+    self.refresh_coordinate_feature_dropdown()
+    i = int(self.coordinate_feature_dropdown.SelectedIndex)
+    if i < 0 or i >= len(self.coordinate_feature_options):
+        self.coordinate_table_summary.Text = u"Chưa có đường đặc trưng hợp lệ. Kiểm tra bộ tham số ở Mode 1."
+        return
+    key = self.coordinate_feature_options[i]
+    axis_index = int(self.coordinate_axis_dropdown.SelectedIndex)
+    axes = ["Y", "Z"] if axis_index == 2 else ["Z" if axis_index == 1 else "Y"]
+    prefix = TEXT_TYPE(self.coordinate_column_name.Text).strip()
+    existing_pairs = set((x["feature_label"], x["axis"]) for x in self.coordinate_extra_columns)
+    existing_names = set(TEXT_TYPE(x["name"]).lower() for x in self.coordinate_extra_columns)
+    additions = []
+    for axis in axes:
+        if (key, axis) in existing_pairs: continue
+        name = (prefix + ("_" + axis if len(axes) > 1 else "")) if prefix else key + "_" + axis
+        if name.lower() in existing_names:
+            self.coordinate_table_summary.Text = u"Tên cột đã có: %s. Đổi tên hoặc để trống để tự đặt tên." % name
+            return
+        additions.append(dict(name=name, feature_label=key, axis=axis)); existing_names.add(name.lower())
+    self.coordinate_extra_columns.extend(additions)
+    self.coordinate_table_data = None
+    self.v6_coordinate_notice = u"Đã thêm %d cột. Mỗi cặp đường/đại lượng chỉ thêm một lần." % len(additions)
+    self.update_coordinate_extra_summary()
+    self.coordinate_column_name.Text = u""
+
+
+def v6_add_all_coordinate_columns(self, sender=None, event=None):
+    self.refresh_coordinate_feature_dropdown()
+    seen = set((x["feature_label"], x["axis"]) for x in self.coordinate_extra_columns)
+    names = set(TEXT_TYPE(x["name"]).lower() for x in self.coordinate_extra_columns)
+    added = 0
+    for key in self.coordinate_feature_options:
+        for axis in ("Y", "Z"):
+            if (key, axis) in seen: continue
+            name = key + "_" + axis
+            while name.lower() in names: name += "_1"
+            self.coordinate_extra_columns.append(dict(name=name, feature_label=key, axis=axis))
+            seen.add((key, axis)); names.add(name.lower()); added += 1
+    self.coordinate_table_data = None
+    self.v6_coordinate_notice = u"Đã thêm %d cột Y/Z từ đúng các đường đang có, gồm cả keel khi Bk=0." % added
+    self.update_coordinate_extra_summary()
+
+
+def v6_build_linesplan(self):
+    body = v6_old_build_linesplan(self)
+    self.coordinate_column_name.Text = u""
+    self.coordinate_axis_options = [u"Nửa rộng |Y|", u"Cao Z-baseline", u"Cặp Y và Z"]
+    self.coordinate_axis_dropdown.DataStore = list(self.coordinate_axis_options)
+    self.coordinate_axis_dropdown.SelectedIndex = 2
+    self.coordinate_extra_summary.Height = 100
+    self.v6_coordinate_tools = forms.DynamicLayout(); self.v6_coordinate_tools.Spacing = drawing.Size(8, 4)
+    button = forms.Button(Text=u"Thêm toàn bộ mép chine / gân Planing (Y + Z)")
+    button.Click += self.v6_add_all_coordinate_columns
+    self.v6_coordinate_tools.AddRow(button, None)
+    self.v6_coordinate_tools.AddRow(r3_label(u"Dải chine vỏ và gân nâng được tách riêng. Chỉ thêm các đường thật sự có trong mô hình; không dùng bộ Upper Inner/Outer của Fishing."))
+    root = forms.DynamicLayout(); root.AddRow(self.v6_coordinate_tools); root.Add(body, yscale=True)
+    self.refresh_coordinate_feature_dropdown(); return root
+
+
+def v6_hydro_load(self):
+    L = float(self.params.length) / float(self.params.units_per_meter)
+    return dict(lcg_m=v6_optional_number(self.v6_lcg_field.Text, u"LCG từ X=0", 0., L),
+                kg_m=v6_optional_number(self.v6_kg_field.Text, u"KG trên baseline", 0.),
+                source=getattr(self, "v6_load_source", "user_declared"))
+
+
+def v6_invalidate_hydro(self, message):
+    self.last_hydro_signature = None; self.last_hydro_results = []
+    self.hydro_single_results = []; self.hydro_range_results = []
+    if hasattr(self, "hydro_report_area"): self.hydro_report_area.Text = message
+    if hasattr(self, "hydro_result_label"): self.hydro_result_label.Text = message
+    if hasattr(self, "hydro_quality_label"): self.hydro_quality_label.Text = u"Cần tính lại theo dữ liệu hiện tại."
+
+
+def v6_load_changed(self, sender=None, event=None):
+    if getattr(self, "v6_syncing_load", False): return
+    self.v6_load_source = "user_declared"
+    self.v6_invalidate_hydro(u"Đã đổi LCG/KG. Tính lại thủy tĩnh để cập nhật GM và chênh lệch LCG-LCB.")
+    self.v6_syncing_load = True
+    try:
+        if hasattr(self, "r3_mission_fields"):
+            for k, f in [("lcg_m", self.v6_lcg_field), ("kg_m", self.v6_kg_field)]:
+                self.r3_mission_fields[k].Text = f.Text
+            self.r6_clear_results(u"Đã đổi LCG/KG; cần tính lại sức cản.")
+    finally: self.v6_syncing_load = False
+
+
+def v6_mission_changed(self, sender=None, event=None):
+    if getattr(self, "v6_syncing_load", False): return
+    self.v6_syncing_load = True
+    try:
+        if hasattr(self, "v6_lcg_field"):
+            self.v6_lcg_field.Text = self.r3_mission_fields["lcg_m"].Text
+            self.v6_kg_field.Text = self.r3_mission_fields["kg_m"].Text
+            self.v6_load_source = "mode4_declared_load"
+            try:
+                density = v6_optional_number(self.r3_mission_fields["rho_kg_m3"].Text, u"Khối lượng riêng nước", 500., 1500.)
+                if density is not None: self.hydro_density_input.Value = density / 1000.
+            except ValueError: pass
+            self.v6_invalidate_hydro(u"Đã đổi điều kiện tải ở Mode 4. LCG/KG đã đồng bộ; tính lại bảng thủy tĩnh.")
+        self.r6_clear_results(u"Đầu vào sức cản đã đổi. Nhấn Tính để cập nhật kết quả.")
+    finally: self.v6_syncing_load = False
+
+
+def v6_density_changed(self, sender=None, event=None):
+    if getattr(self,"v6_syncing_load",False): return
+    self.v6_syncing_load = True
+    try:
+        self.v6_invalidate_hydro(u"Đã đổi khối lượng riêng nước. Cần tính lại thủy tĩnh.")
+        if hasattr(self,"r3_mission_fields"):
+            self.r3_mission_fields["rho_kg_m3"].Text = TEXT_TYPE(float(self.hydro_density_input.Value)*1000.)
+            self.r6_clear_results(u"Khối lượng riêng nước đã đổi; cần tính lại sức cản.")
+    finally: self.v6_syncing_load = False
+
+
+def v6_copy_mission_load(self, sender=None, event=None):
+    self.v6_mission_changed()
+    self.v6_load_label.Text = u"Đã lấy LCG/KG đang nhập ở Mode 4. Nếu đang dùng mẫu thử, đây cũng là dữ liệu thử."
+
+
+def v6_build_hydro(self):
+    body = v6_old_build_hydro(self)
+    self.v6_lcg_field = forms.TextBox(Text=u""); self.v6_lcg_field.Width = 115
+    self.v6_kg_field = forms.TextBox(Text=u""); self.v6_kg_field.Width = 115
+    self.v6_lcg_field.TextChanged += self.v6_load_changed
+    self.v6_kg_field.TextChanged += self.v6_load_changed
+    self.hydro_density_input.ValueChanged += self.v6_density_changed
+    self.v6_load_label = r3_label(u"LCG/KG là đầu vào của trạng thái tải. Để trống khi chưa biết; phần mềm vẫn tính thủy tĩnh hình học, không tự gán GM.")
+    load = forms.DynamicLayout(); load.Padding = drawing.Padding(12); load.Spacing = drawing.Size(8, 5)
+    load.AddRow(r6_heading(u"TRỌNG TÂM KHAI BÁO CHO ỔN ĐỊNH BAN ĐẦU"))
+    copy_button = forms.Button(Text=u"Lấy LCG/KG từ Mode 4"); copy_button.Click += self.v6_copy_mission_load
+    load.AddRow(r3_label(u"LCG từ đuôi X=0 (m)"), self.v6_lcg_field,
+                r3_label(u"KG trên baseline (m)"), self.v6_kg_field, copy_button, None)
+    load.AddRow(self.v6_load_label)
+    self.hydro_report_area.Height = 420
+    root = forms.DynamicLayout(); root.AddRow(load); root.Add(body, yscale=True)
+    return root
+
+
+def v6_hydro_signature(self, drafts):
+    return v6_old_hydro_signature(self, drafts) + (TEXT_TYPE(self.v6_lcg_field.Text).strip(), TEXT_TYPE(self.v6_kg_field.Text).strip())
+
+
+def v6_calculate_hydro_single(self, sender=None, event=None):
+    try:
+        if not self.r7_flush_length(): return
+        self.params.v6_load_inputs = self.v6_hydro_load()
+        return v6_old_hydro_single(self, sender, event)
+    except Exception as error:
+        self.v6_invalidate_hydro(u"LCG/KG không hợp lệ: " + TEXT_TYPE(error))
+
+
+def v6_calculate_hydro_range(self, sender=None, event=None):
+    try:
+        if not self.r7_flush_length(): return
+        self.params.v6_load_inputs = self.v6_hydro_load()
+        return v6_old_hydro_range(self, sender, event)
+    except Exception as error:
+        self.v6_invalidate_hydro(u"LCG/KG không hợp lệ: " + TEXT_TYPE(error))
+
+
+def v6_format_hydro_single(result):
+    text = v6_old_hydro_formatter(result)
+    if not result or result.get("status") == "INVALID": return text
+    labels = [(u"LCG khai báo", "lcg_input_m", "m"), (u"KG khai báo", "kg_input_m", "m"),
+              (u"GM ngang ban đầu", "gmt_m", "m"), (u"GM dọc ban đầu", "gml_m", "m"),
+              (u"LCG - LCB tại mớn xét", "lcg_minus_lcb_m", "m"),
+              (u"TPC", "tpc_t_cm", "t/cm"), (u"MCT 1 cm theo LWL", "mct1cm_tm", "t.m/cm")]
+    extra = []
+    for label, key, unit in labels:
+        v = result.get(key)
+        extra.append(u"%s: %s" % (label, u"%.4f %s" % (v, unit) if v is not None else u"chưa đủ đầu vào"))
+    return text + u"\n" + u"\n".join(extra)
+
+
+# -*- coding: utf-8 -*-
+def v6_build_resistance(self):
+    self.r3_res_rows, self.r3_res_choices = [], []
+    self.r3_res_running, self.r3_res_cancel = False, False
+    self.r3_res_doc = int(sc.doc.RuntimeSerialNumber)
+    self.r3_res_timer = forms.UITimer(); self.r3_res_timer.Interval = .05
+    self.r3_res_timer.Elapsed += self.r3_res_tick
+    self.r3_mission_fields = {}
+    root = forms.DynamicLayout(); root.Padding = drawing.Padding(10); root.Spacing = drawing.Size(8, 6)
+    self.r3_res_type_label = r3_label(u"Hình học lấy từ Mode 1. Nhập tải và tốc độ, rồi nhấn Tính. Các số khởi tạo là bộ thử, không phải tải đo của tàu mẫu.")
+    root.AddRow(self.r3_res_type_label)
+    trial = r5_preset("savitsky")[1]
+    main = forms.DynamicLayout(); main.Spacing = drawing.Size(8, 5)
+    self.r6_advanced = forms.DynamicLayout(); self.r6_advanced.Spacing = drawing.Size(8, 5); self.r6_advanced.Visible = False
+    fields = [("mass_kg",u"Khối lượng (kg)"),("lcg_m",u"LCG từ đuôi X=0 (m)"),
+              ("kg_m",u"KG trên baseline (m)"),("design_speed_kn",u"Tốc độ thiết kế (kn)"),
+              ("speeds_kn",u"Các tốc độ thêm (ngăn bằng ;)"),("thrust_height_m",u"Cao lực đẩy trên baseline (m; trống=KG)"),
+              ("rho_kg_m3",u"Khối lượng riêng nước (kg/m3)"),("nu_m2_s",u"Độ nhớt (m2/s)"),
+              ("gm_min_m",u"GM tối thiểu để so sánh (m)"),("freeboard_min_m",u"Mạn khô tối thiểu (m)")]
+    for i in range(0, len(fields), 2):
+        row = []
+        for key, label in fields[i:i+2]:
+            value = trial[key]
+            text = u";".join(TEXT_TYPE(x) for x in value) if isinstance(value, list) else TEXT_TYPE(value)
+            field = forms.TextBox(Text=text); field.Width = 125
+            self.r3_mission_fields[key] = field; row.extend([r3_label(label), field])
+        (main if i < 4 else self.r6_advanced).AddRow(*row)
+    root.AddRow(main)
+    self.r6_advanced_check = forms.CheckBox(Text=u"Thông số nâng cao / dải tốc độ / kiểm tra công thức")
+    self.r6_advanced_check.CheckedChanged += self.r6_toggle_advanced
+    root.AddRow(self.r6_advanced_check)
+    tools = forms.DynamicLayout(); tools.Spacing = drawing.Size(6, 0)
+    for title, handler in [(u"Kiểm tra đường", self.r4_check_lines),(u"Kiểm tra kín vỏ", self.r5_check_closed),
+                           (u"Chỉ giải công thức", self.r5_trial_solver),(u"Điền lại tải thử", self.r5_load_trial_mission)]:
+        b = forms.Button(Text=title); b.Click += handler; tools.AddRow(b)
+    self.r6_advanced.AddRow(tools); root.AddRow(self.r6_advanced)
+    buttons = forms.DynamicLayout(); buttons.Spacing = drawing.Size(8, 0)
+    calc = forms.Button(Text=u"TÍNH THÂN HIỆN TẠI"); calc.Click += self.r3_res_single
+    example = forms.Button(Text=u"Đổi sang thân mẫu + tải thử Savitsky"); example.Click += self.v6_trial_example
+    export = forms.Button(Text=u"Xuất kết quả"); export.Click += self.r3_res_export
+    buttons.AddRow(calc, example, export, None); root.AddRow(buttons)
+    self.v6_result_state = r6_heading(u"CHƯA CÓ KẾT QUẢ")
+    root.AddRow(self.v6_result_state)
+    kpis = forms.DynamicLayout(); kpis.Spacing = drawing.Size(18, 4); self.v6_kpis = {}
+    labels, values = [], []
+    for key, title in [("R",u"R (kN)"),("PE",u"P hữu ích (kW)"),("trim",u"Chúi động (°)"),("GM",u"GM tĩnh (m)"),("rank",u"Hạng trong tập mẫu")]:
+        label = r6_heading(u"--"); self.v6_kpis[key] = label
+        labels.append(r3_label(title)); values.append(label)
+    kpis.AddRow(*labels); kpis.AddRow(*values); root.AddRow(kpis)
+    self.v6_speed_host = forms.Panel(); root.AddRow(self.v6_speed_host)
+    self.v6_result_note = r3_label(u"P hữu ích = R × tốc độ. Đây chưa phải công suất máy hoặc kết quả CFD.")
+    root.AddRow(self.v6_result_note)
+    self.r3_res_case = forms.DropDown(); self.r3_res_case.Width = 390
+    self.r3_res_case.SelectedIndexChanged += self.v6_result_selected
+    select = forms.DynamicLayout(); select.Spacing = drawing.Size(6, 0)
+    draw = forms.Button(Text=u"Dựng mẫu chọn ở Mode 1"); draw.Click += self.r3_res_draw
+    recheck = forms.Button(Text=u"Tính lại mẫu chọn"); recheck.Click += self.r3_res_recheck
+    select.AddRow(r3_label(u"Mẫu đang xem"), self.r3_res_case, draw, recheck, None); root.AddRow(select)
+    self.r6_table_host = forms.Panel(); root.AddRow(self.r6_table_host)
+    self.v6_batch_check = forms.CheckBox(Text=u"Khảo sát nhiều mẫu (tối đa 3 biến / 100 mẫu)")
+    self.v6_batch_check.CheckedChanged += self.v6_toggle_batch; root.AddRow(self.v6_batch_check)
+    self.v6_batch_panel = forms.DynamicLayout(); self.v6_batch_panel.Spacing = drawing.Size(8, 4); self.v6_batch_panel.Visible = False
+    self.v6_batch_panel.AddRow(r3_label(u"Mỗi bộ tham số phải dựng được vỏ và giải cùng khối lượng / LCG / KG. Số hạng chỉ áp dụng trong miền Savitsky. Gân nâng cần khảo sát chuyển động riêng."))
+    specs = dict((f[0], f) for f in R4_FIELDS); labels = [specs[k][2] for k in R6_SURVEY_KEYS]
+    self.r6_axis_rows = []; grid = forms.DynamicLayout(); grid.Spacing = drawing.Size(8, 4)
+    grid.AddRow(*[r3_label(x) for x in [u"Dùng",u"Tham số",u"Min",u"Max",u"Bước"]])
+    base = r3_shape_defaults()
+    for i in range(3):
+        use = forms.CheckBox(); use.Checked = i == 0
+        drop = forms.DropDown(); drop.DataStore = labels; drop.SelectedIndex = i; drop.Width = 300
+        v = base[R6_SURVEY_KEYS[i]]; step = [2., 1., .1][i]
+        a, b, stepper = [forms.TextBox(Text=TEXT_TYPE(x)) for x in [v-step, v+step, step]]
+        for field in [a, b, stepper]: field.Width = 90
+        entry = (use, drop, a, b, stepper); self.r6_axis_rows.append(entry)
+        drop.SelectedIndexChanged += lambda sender,event,entry=entry:self.r6_axis_changed(entry)
+        grid.AddRow(*entry)
+    self.v6_batch_panel.AddRow(grid)
+    batch = forms.Button(Text=u"Tạo và so sánh các mẫu"); batch.Click += self.r3_res_batch
+    stop = forms.Button(Text=u"Dừng sau mẫu hiện tại"); stop.Click += self.r3_res_stop
+    self.v6_batch_panel.AddRow(batch, stop, None); root.AddRow(self.v6_batch_panel)
+    self.r6_details_check = forms.CheckBox(Text=u"Chi tiết bộ giải và lý do không xếp hạng")
+    self.r6_details_check.CheckedChanged += self.r6_toggle_details; root.AddRow(self.r6_details_check)
+    self.r3_res_report = forms.TextArea(); self.r3_res_report.ReadOnly = True
+    self.r3_res_report.Height = 180; self.r3_res_report.Visible = False; model112_set_table_font(self.r3_res_report)
+    root.AddRow(self.r3_res_report)
+    self.r3_res_status = r3_label(u"Chưa tính. Nút Ví dụ chuẩn cho phép kiểm tra nhanh các con số của bộ giải.")
+    root.AddRow(self.r3_res_status)
+    for field in self.r3_mission_fields.values(): field.TextChanged += self.v6_mission_changed
+    self.r6_render_table([]); self.v6_render_result(None)
+    scroll = forms.Scrollable(); scroll.Content = root; return scroll
+
+
+def v6_toggle_batch(self, sender=None, event=None):
+    self.v6_batch_panel.Visible = bool(self.v6_batch_check.Checked)
+
+
+def v6_read_mission(self, shape):
+    fields = self.r3_mission_fields
+    p = dict((k, v.Text.strip().replace(",", ".")) for k, v in fields.items() if k != "speeds_kn")
+    if not p["thrust_height_m"]: p.pop("thrust_height_m")
+    design = p112_number(p["design_speed_kn"], u"tốc độ thiết kế", .1, 150.)
+    extra = fields["speeds_kn"].Text.strip()
+    p["speeds_kn"] = [p112_number(x.strip().replace(",", "."), u"tốc độ thêm", .1, 150.)
+                      for x in extra.split(";") if x.strip()] + [design]
+    return p112_validate_mission(p, shape["length_m"])
+
+
+def v6_render_result(self, case):
+    if not hasattr(self, "v6_result_state"): return
+    if not case:
+        self.v6_result_state.Text = u"CHƯA CÓ KẾT QUẢ"
+        for field in self.v6_kpis.values(): field.Text = u"--"
+        self.v6_speed_host.Content = r3_label(u"Bảng tốc độ sẽ hiện ngay sau khi tính.")
+        self.v6_result_note.Text = u"P hữu ích = R × tốc độ. Kết quả tham khảo ngoài miền không được xếp hạng."
+        return
+    view = v6_result_view(case); r = view["result"]; h = case.get("hydro", {})
+    self.v6_result_state.Text = case["case_id"] + u": " + view["state"]
+    self.v6_kpis["R"].Text = u"%.3f" % (r["R_N"] / 1000.) if view["numerical"] else u"--"
+    self.v6_kpis["PE"].Text = u"%.2f" % r["PE_kW"] if view["numerical"] else u"--"
+    self.v6_kpis["trim"].Text = u"%.3f" % r["trim_deg"] if view["numerical"] else u"--"
+    self.v6_kpis["GM"].Text = u"%.3f" % h["GM_m"] if h.get("status") == "OK" else u"--"
+    self.v6_kpis["rank"].Text = TEXT_TYPE(case.get("rank") or u"--")
+    grid = forms.DynamicLayout(); grid.Spacing = drawing.Size(15, 4)
+    grid.AddRow(*[r6_heading(x) for x in [u"Tốc độ (kn)", view["role"]+u" (kN)",u"P hữu ích (kW)",u"Chúi (°)",u"L ướt keel (m)",u"Phạm vi"]])
+    for row in case.get("curve", []):
+        values = [u"%.2f" % row.get("speed_kn", 0.)]
+        for key, factor, digits in [("R_N", .001, 3),("PE_kW",1.,2),("trim_deg",1.,3),("Lk_m",1.,3)]:
+            value = row.get(key)
+            values.append((u"%.*f" % (digits, value*factor)) if value is not None and is_finite_number(value) else u"--")
+        values.append(u"Trong miền" if row.get("status") == "OK" else u"Ngoài miền / chưa có nghiệm")
+        grid.AddRow(*[r3_label(x) for x in values])
+    self.v6_speed_host.Content = grid
+    reason = case.get("reason", "") or u"; ".join(row.get("reason", "") for row in case.get("curve", []) if row.get("reason"))
+    self.v6_result_note.Text = (u"R và P phía trên là số tham khảo, chưa đại diện hiệu quả gân / bo đuôi. " if not view["in_scope"] else u"") + \
+        (reason or (u"Chỉ kiểm tra công thức, chưa có thủy tĩnh và GM." if view["formula_only"] else u"Sức cản thân trần trong nước tĩnh. P hữu ích chưa phải công suất máy."))
+
+
+def v6_result_selected(self, sender=None, event=None):
+    choices = getattr(self, "r3_res_choices", [])
+    i = int(self.r3_res_case.SelectedIndex)
+    self.v6_render_result(choices[i] if 0 <= i < len(choices) else None)
+
+
+def v6_render_case_table(self, rows):
+    table = forms.DynamicLayout(); table.Spacing = drawing.Size(12, 4)
+    self.r6_table_values = []
+    if len(rows) > 1:
+        table.AddRow(*[r6_heading(x) for x in [u"Mẫu",u"β (°)",u"α (°)",u"R so sánh (kN)",u"GM (m)",u"Hạng",u"Kết luận"]])
+        for c in rows:
+            h = c.get("hydro", {}); q = c["shape"]
+            values = [c["case_id"],u"%.2f" % q["beta_deg"],u"%.2f" % q["rake_deg"],
+                      u"%.3f" % (c["objective_R_N"]/1000.) if c.get("rank") else u"--",
+                      u"%.3f" % h["GM_m"] if h.get("status") == "OK" else u"--",
+                      TEXT_TYPE(c.get("rank") or u"--"),u"Được so sánh" if c.get("rank") else u"Không xếp hạng"]
+            self.r6_table_values.append(values); table.AddRow(*[r3_label(x) for x in values])
+    self.r6_table_host.Content = table
+    if not rows: self.v6_render_result(None)
+
+
+def v6_res_refresh(self):
+    ranked = p112_rank_cases(self.r3_res_rows)
+    self.r3_res_choices = ranked + [c for c in self.r3_res_rows if c not in ranked]
+    self.r3_res_case.DataStore = [u"%s - %s" % (c["case_id"], u"hạng %s" % c["rank"] if c.get("rank") else u"xem kết quả / lý do") for c in self.r3_res_choices]
+    self.r3_res_case.SelectedIndex = 0 if self.r3_res_choices else -1
+    self.r6_render_table(self.r3_res_choices)
+    self.v6_result_selected()
+    lines = []
+    for c in self.r3_res_choices:
+        lines.extend([u"%s: %s" % (c["case_id"], v6_result_view(c)["state"]), TEXT_TYPE(c.get("reason", ""))])
+        for row in c.get("curve", []):
+            numbers = (u"R %.3f kN; PE %.3f kW; trim %.3f deg; Lk %.3f m" %
+                       (row["R_N"]/1000.,row["PE_kW"],row["trim_deg"],row["Lk_m"])) if row.get("R_N") is not None else u"chưa có nghiệm"
+            lines.append(u"%.3f kn: %s; %s; %s" % (row.get("speed_kn", 0.),numbers,row.get("status", ""),row.get("reason", "")))
+    self.r3_res_report.Text = u"\n".join(lines)
+    self.r3_res_status.Text = u"%d mẫu đã xử lý; %d mẫu được xếp hạng. Chọn mẫu để xem chi tiết theo tốc độ." % (len(self.r3_res_rows), len(ranked))
+
+
+def v6_trial_solver(self, sender=None, event=None):
+    try:
+        self.r3_check_resistance_type(); q = r3_shape_from_params(self.params); m = self.r3_read_mission(q)
+        row = dict(case_id="F0", shape=q, mission=m, curve=[p112_resistance(q,m,v) for v in m["speeds_kn"]],
+                   status="FORMULA_ONLY", geometry_status="UNTESTED", reason=u"Chỉ kiểm tra triển khai công thức. Chưa kiểm tra vỏ kín, GM hoặc cân bằng nổi.",
+                   signature=p112_payload_signature(q,m), source="FORMULA_CHECK", seed=None)
+        self.r6_clear_results(); self.r3_res_rows = [row]; self.r3_res_refresh()
+    except Exception as error: self.r3_res_error(error)
+
+
+def v6_trial_example(self, sender=None, event=None):
+    if not r3_is_planing(self.params): self.r3_set_hull_type("planing")
+    self.r5_load_trial_hull(sender,event)
+    self.v6_copy_mission_load()
+    self.v6_load_source = "savitsky_trial_not_measured_load"
+    self.r5_trial_solver(sender,event)
+
+
+# -*- coding: utf-8 -*-
+def v6_motion_fields(self):
+    values = dict((k, f.Text.strip().replace(",", ".")) for k, f in self.v6_motion_inputs.items())
+    # The source description is text, not a decimal number.
+    for key in ["source", "case_id", "wave_id"]:
+        values[key] = self.v6_motion_inputs[key].Text.strip()
+    values["source_kind"] = ["measurement", "CFD", "other_solver"][max(0, int(self.v6_motion_kind.SelectedIndex))]
+    return values
+
+
+def v6_build_motion(self):
+    self.v6_motion_cases = []; self.v6_width_cases = []; self.v6_motion_inputs = {}
+    root = forms.DynamicLayout(); root.Padding = drawing.Padding(10); root.Spacing = drawing.Size(8, 6)
+    root.AddRow(r6_heading(u"HEAVE - PITCH - GIA TỐC TẠI GHẾ NGỒI"))
+    root.AddRow(r3_label(u"Phân tích chuỗi đo hoặc mô phỏng đã có. Tab CFD / OpenFOAM chạy bộ giải ngoài Rhino; tab này nhận dữ liệu chuyển động để hậu xử lý."))
+    root.AddRow(r3_label(u"CSV: time_s, heave_m, pitch_deg. Heave tại trọng tâm, trục Z thế giới; pitch dương nâng mũi, gồm góc chúi trung bình. Có thể thêm az_cg_m_s2 đã loại trọng lực."))
+    form = forms.DynamicLayout(); form.Spacing = drawing.Size(8, 4)
+    fields = [("case_id",u"Mã ca", "R001"),("source",u"Nhóm thí nghiệm / bộ giải / điều kiện", ""),
+              ("hs_m",u"Chiều cao sóng Hs (m)",""),("tp_s",u"Chu kỳ đỉnh Tp (s)",""),
+              ("heading_deg",u"Hướng sóng (°; 0 = đối đầu)","0"),("seat_x_m",u"X ghế từ đuôi (m)",""),
+              ("seat_z_m",u"Z ghế trên baseline (m; trống=KG)",""),
+              ("pitch_radius_m",u"Bán kính quán tính pitch k55 (m)",""),
+              ("wave_id",u"Phổ / seed / mã đợt sóng dùng chung","")]
+    for i in range(0, len(fields), 2):
+        controls = []
+        for key, label, default in fields[i:i+2]:
+            f = forms.TextBox(Text=default); f.Width = 145 if key != "source" else 250
+            self.v6_motion_inputs[key] = f; controls.extend([r3_label(label), f])
+        form.AddRow(*controls)
+    self.v6_motion_kind = forms.DropDown(); self.v6_motion_kind.DataStore = [u"Đo thực nghiệm",u"CFD",u"Bộ giải khác"]
+    self.v6_motion_kind.SelectedIndex = 0; form.AddRow(r3_label(u"Loại nguồn"),self.v6_motion_kind,None)
+    root.AddRow(form)
+    root.AddRow(r3_label(u"Tải, LCG, KG và tốc độ lấy từ tab Sức cản. Bộ tham số hình học và rộng gân lấy từ Mode 1 tại lúc nhập. Người dùng phải chọn đúng cấu hình của file kết quả."))
+    row = forms.DynamicLayout(); row.Spacing = drawing.Size(6, 0)
+    for text, action in [(u"Nhập CSV và tính chỉ số", self.v6_import_motion),
+                         (u"Xuất kết quả so sánh", self.v6_export_motion),
+                         (u"Xóa danh sách kết quả", self.v6_clear_motion)]:
+        b = forms.Button(Text=text); b.Click += action; row.AddRow(b)
+    root.AddRow(row)
+    self.v6_motion_table = forms.Panel(); root.AddRow(self.v6_motion_table)
+    self.v6_motion_status = r3_label(u"Chưa có dữ liệu. So sánh cần cùng nguồn, tải, quán tính pitch, đợt sóng, tốc độ, ghế, thời lượng và hình học nền. Thiếu k55 hoặc mã sóng vẫn tính chỉ số, chưa xếp hạng.")
+    root.AddRow(self.v6_motion_status)
+    root.AddRow(r6_heading(u"KẾ HOẠCH KHẢO SÁT BỀ RỘNG GÂN NÂNG"))
+    root.AddRow(r3_label(u"Chỉ thay rộng gân nâng đáy, giữ dải chine vỏ và các biến hình dáng khác. Mức 0 là ca đối chứng bỏ gân nâng. Đây là kế hoạch lấy dữ liệu, chưa có kết quả sức cản/độ êm dự báo."))
+    self.v6_width_input = forms.TextBox(Text="0;0.04;0.08;0.12"); self.v6_width_input.Width = 280
+    row = forms.DynamicLayout(); row.Spacing = drawing.Size(8, 0)
+    row.AddRow(r3_label(u"Rộng từng gân (m; ngăn bằng ;)"),self.v6_width_input,None); root.AddRow(row)
+    row = forms.DynamicLayout(); row.Spacing = drawing.Size(6, 0)
+    for text, action in [(u"Nạp mẫu có gân nâng",self.v6_load_lifting_seed),(u"Lập danh sách ca",self.v6_make_width_study),
+                         (u"Xuất kế hoạch + CSV mẫu",self.v6_export_width_study)]:
+        b = forms.Button(Text=text); b.Click += action; row.AddRow(b)
+    root.AddRow(row)
+    self.v6_width_choice = forms.DropDown(); self.v6_width_choice.Width = 450
+    apply = forms.Button(Text=u"Áp dụng ca chọn vào Mode 1"); apply.Click += self.v6_apply_width_case
+    root.AddRow(self.v6_width_choice,apply,None)
+    self.v6_width_summary = r3_label(u"Bật ít nhất một gân nâng ở Mode 1 để lập khảo sát. Bề rộng là tham số hình học, không phải phần trăm giảm say sóng.")
+    root.AddRow(self.v6_width_summary)
+    root.AddRow(r3_label(u"Đọc kết quả: heave/pitch RMS mô tả dao động, gia tốc RMS/P95/đỉnh tại ghế mô tả kích thích cơ học. Phân tích chỉ xét heave-pitch; sóng xiên cần đánh giá thêm roll. Các chỉ số chưa trọng số tần số và không phải phân hạng tiện nghi ISO hoặc dự báo say sóng. Vi phân dữ liệu nhiễu có thể làm tăng gia tốc ước lượng."))
+    scroll = forms.Scrollable(); scroll.Content = root; return scroll
+
+
+def v6_import_motion(self, sender=None, event=None):
+    try:
+        if not self.r7_flush_length(): return
+        self.r3_check_resistance_type()
+        q = r3_shape_from_params(self.params); mission = self.r3_read_mission(q)
+        fields = self.v6_motion_fields(); fields["speed_kn"] = mission["design_speed_kn"]
+        meta = v6_motion_metadata(q, mission, fields)
+        path = rs.OpenFileName(u"Nhập chuỗi heave / pitch (CG)",u"CSV (*.csv)|*.csv||")
+        if not path: return
+        if os.path.getsize(path) > 20*1024*1024: raise ValueError(u"CSV vượt 20 MB. Chọn đoạn phân tích ngắn hơn.")
+        with io.open(path,"r",encoding="utf-8-sig") as f: text = f.read()
+        digest = hashlib.sha256(text.encode("utf-8")).hexdigest()
+        if any(c.get("trace_sha256") == digest for c in self.v6_motion_cases):
+            raise ValueError(u"Chuỗi này đã nhập. Không dùng lại cùng dữ liệu để đại diện cho một bề rộng gân khác.")
+        if any(c["metadata"]["case_id"] == meta["case_id"] for c in self.v6_motion_cases):
+            raise ValueError(u"Mã ca đã có. Đổi mã để phân biệt các phép đo/mô phỏng.")
+        result = v6_motion_metrics(v6_parse_motion_csv(text), meta)
+        result.update(trace_sha256=digest, trace_file=os.path.basename(path))
+        self.v6_motion_cases.append(result); self.v6_refresh_motion()
+    except Exception as error: self.v6_motion_status.Text = u"Chưa nhận kết quả: " + TEXT_TYPE(error)
+
+
+def v6_refresh_motion(self):
+    self.v6_motion_cases = v6_compare_motion(self.v6_motion_cases)
+    grid = forms.DynamicLayout(); grid.Spacing = drawing.Size(12, 4)
+    headers = [u"Ca",u"Rộng gân (mm)",u"Heave RMS (m)",u"Pitch RMS (°)",u"aZ ghế RMS (m/s²)",u"P95 |aZ|",u"So với ca đầu"]
+    grid.AddRow(*[r6_heading(x) for x in headers])
+    for c in self.v6_motion_cases:
+        meta = c["metadata"]
+        widths = u"/".join(u"%.1f" % (w*1000.) for w in meta["widths_m"]) or u"0 (đối chứng)"
+        values = [meta["case_id"],widths,u"%.4f" % c["heave_rms_m"],u"%.3f" % c["pitch_rms_deg"],
+                  u"%.4f" % c["az_seat_rms_m_s2"],u"%.4f" % c["az_seat_p95_abs_m_s2"],
+                  u"Hạng RMS %s" % c["metric_rank"] if c["comparable_to_first"] else u"Thiếu / khác điều kiện"]
+        grid.AddRow(*[r3_label(x) for x in values])
+    self.v6_motion_table.Content = grid
+    self.v6_motion_status.Text = u"Đã phân tích %d chuỗi. Hạng chỉ theo gia tốc RMS chưa trọng số trong nhóm cùng điều kiện, chưa là kết luận tiện nghi hành khách." % len(self.v6_motion_cases)
+
+
+def v6_clear_motion(self, sender=None, event=None):
+    self.v6_motion_cases = []; self.v6_refresh_motion()
+
+
+def v6_export_motion(self, sender=None, event=None):
+    try:
+        if not self.v6_motion_cases: raise ValueError(u"Chưa có dữ liệu chuyển động.")
+        path = rs.SaveFileName(u"Lưu phân tích heave-pitch",u"JSON (*.json)|*.json||",None,"MODEL112_R6_motion.json")
+        if not path: return
+        cases = v6_compare_motion(self.v6_motion_cases)
+        with io.open(path,"w",encoding="utf-8") as f:
+            f.write(TEXT_TYPE(json.dumps(dict(version=V6_VERSION,kind="imported_motion_kinematics",frequency_weighted=False,cases=cases),ensure_ascii=False,indent=2,allow_nan=False)))
+        rows = [["case_id","widths_m","heave_rms_m","pitch_rms_deg","az_seat_rms_m_s2","az_seat_rms_g","az_seat_p95_abs_m_s2", "az_seat_peak_m_s2","metric_rank","comparable_to_first","speed_kn","Hs_m","Tp_s","heading_deg","seat_x_m","seat_z_m","source","trace_sha256","mass_kg","LCG_m","KG_m","pitch_radius_m","wave_id","start_time_s","duration_s","dt_s","acceleration_method","frequency_weighted"]]
+        for c in cases:
+            m = c["metadata"]
+            rows.append([m["case_id"],";".join(TEXT_TYPE(w) for w in m["widths_m"]),c["heave_rms_m"],c["pitch_rms_deg"],c["az_seat_rms_m_s2"],c["az_seat_rms_g"],c["az_seat_p95_abs_m_s2"],c["az_seat_peak_m_s2"],c.get("metric_rank"),c["comparable_to_first"],m["speed_kn"],m["hs_m"],m["tp_s"],m["heading_deg"],m["seat_x_m"],m["seat_z_m"],m["source"],c["trace_sha256"],m["mass_kg"],m["lcg_m"],m["kg_m"],m.get("pitch_radius_m"),m.get("wave_id"),c["start_time_s"],c["duration_s"],c["dt_s"],c["acceleration_method"],False])
+        p112_write_csv(os.path.splitext(path)[0]+".csv",rows)
+        self.v6_motion_status.Text = u"Đã xuất JSON và CSV. Có lưu nguồn, bề rộng gân, điều kiện, hệ trục và dấu vân tay dữ liệu."
+    except Exception as error: self.v6_motion_status.Text = u"Không xuất được: " + TEXT_TYPE(error)
+
+
+def v6_load_lifting_seed(self, sender=None, event=None):
+    try:
+        if not r3_is_planing(self.params): self.r3_set_hull_type("planing")
+        self.r3_check_resistance_type(); q, unused = r5_preset("g0_lifting")
+        self.r5_apply_shape(q)
+        self.v6_width_summary.Text = u"Đã nạp mẫu hai gân nâng. Đây là hình học khởi tạo; nhập tải và điều kiện sóng thực tế của đợt khảo sát."
+    except Exception as error: self.v6_width_summary.Text = TEXT_TYPE(error)
+
+
+def v6_make_width_study(self, sender=None, event=None):
+    try:
+        if not self.r7_flush_length(): return
+        self.r3_check_resistance_type(); q = r3_shape_from_params(self.params); m = self.r3_read_mission(q)
+        values = [x.strip().replace(",", ".") for x in self.v6_width_input.Text.split(";") if x.strip()]
+        cases = v6_width_study(q,m,values)
+        self.v6_width_cases = cases
+        self.v6_width_choice.DataStore = [u"%s: %.1f mm/gân - %s" % (c["case_id"],c["requested_width_m"]*1000.,
+                                      u"chờ dữ liệu sóng" if c["status"] == "PENDING_WAVE_RESULT" else u"hình học không đạt") for c in cases]
+        self.v6_width_choice.SelectedIndex = 0 if cases else -1
+        invalid = [c for c in cases if c["status"] == "INVALID_GEOMETRY"]
+        self.v6_width_summary.Text = u"%d ca: %d hình học không đạt. Các ca còn lại chờ CFD/thí nghiệm; chưa có dự báo giảm gia tốc." % (len(cases),len(invalid))
+        if invalid: self.v6_width_summary.Text += u"\n" + u"\n".join(c["case_id"]+u": "+c["reason"] for c in invalid)
+    except Exception as error:
+        self.v6_width_cases = []; self.v6_width_choice.DataStore = []
+        self.v6_width_summary.Text = u"Chưa lập được kế hoạch: " + TEXT_TYPE(error)
+
+
+def v6_apply_width_case(self, sender=None, event=None):
+    try:
+        i = int(self.v6_width_choice.SelectedIndex)
+        if i < 0 or i >= len(self.v6_width_cases): raise ValueError(u"Chọn một ca khảo sát trước.")
+        c = self.v6_width_cases[i]
+        if c["status"] != "PENDING_WAVE_RESULT": raise ValueError(c["reason"])
+        self.r5_apply_shape(c["shape"])
+        self.v6_motion_inputs["case_id"].Text = c["case_id"]
+        self.main_pages.SelectedIndex = 0
+        self.status_label.Text = u"Đã áp dụng %s. Dựng đường và vỏ trước khi đưa sang bộ giải sóng." % c["case_id"]
+    except Exception as error: self.v6_width_summary.Text = TEXT_TYPE(error)
+
+
+def v6_export_width_study(self, sender=None, event=None):
+    try:
+        self.v6_make_width_study()
+        if not self.v6_width_cases: return
+        folder = rs.BrowseForFolder(message=u"Nơi lưu kế hoạch rộng gân và mẫu nhập chuyển động")
+        if not folder: return
+        target = os.path.join(folder,"MODEL112_R6_WIDTH_"+build_export_run_token()); os.makedirs(target)
+        rows = [["case_id","width_m","width_over_Bchine","strake_count","mass_kg","LCG_m","KG_m","speed_kn","status","reason"]]
+        fields = self.v6_motion_fields()
+        for c in self.v6_width_cases:
+            m = c["mission"]; q = c["shape"]
+            rows.append([c["case_id"],c["requested_width_m"],c["width_over_chine_beam"],q["strake_count"],m["mass_kg"],m["lcg_m"],m["kg_m"],m["design_speed_kn"],c["status"],c["reason"]])
+            if c["status"] != "PENDING_WAVE_RESULT": continue
+            payload = dict(schema="MODEL112_PLANING_R5_FIX3",version=V6_VERSION,units="metres_full_breadths_degrees",shape=q,
+                           mission_fields=dict((k,u";".join(TEXT_TYPE(x) for x in v) if isinstance(v,list) else TEXT_TYPE(v)) for k,v in m.items() if k in self.r3_mission_fields),
+                           research_case=c["case_id"],wave_fields_declared=fields,motion_results_available=False)
+            with io.open(os.path.join(target,c["case_id"]+"_shape.json"),"w",encoding="utf-8") as f:
+                f.write(TEXT_TYPE(json.dumps(payload,ensure_ascii=False,indent=2,allow_nan=False)))
+            with io.open(os.path.join(target,c["case_id"]+"_motion.csv"),"w",encoding="utf-8-sig") as f:
+                f.write(u"time_s,heave_m,pitch_deg\n")
+        p112_write_csv(os.path.join(target,"study_plan.csv"),rows)
+        with io.open(os.path.join(target,"README.txt"),"w",encoding="utf-8-sig") as f:
+            f.write(u"Mỗi JSON nạp được ở Mode 1 > Nạp tham số. Dựng và kiểm tra từng vỏ.\n"
+                    u"Các CSV chuyển động chỉ có tiêu đề, chưa có dữ liệu vật lý. Điền chuỗi từ CFD/thí nghiệm cùng tải/sóng/tốc độ, rồi nhập vào tab Chuyển động.\n"
+                    u"Gân nâng tách khỏi dải chine vỏ. Mức rộng 0 bỏ toàn bộ gân nâng làm đối chứng. Không suy ra hiệu quả gân bằng Savitsky cơ bản.\n")
+        self.v6_width_summary.Text = u"Đã xuất kế hoạch và JSON hình học, kèm CSV chuyển động trống: " + target
+    except Exception as error: self.v6_width_summary.Text = u"Không xuất được kế hoạch: " + TEXT_TYPE(error)
+
+
+def v7_build_cfd_tab(self):
+    """Load the optional external-solver frontend; keep the four main modes."""
+    try:
+        import sys as _sys
+        _base = os.path.dirname(os.path.abspath(__file__))
+        if _base in _sys.path:
+            _sys.path.remove(_base)
+        _sys.path.insert(0, _base)
+        _cached = _sys.modules.get("model112_cfd")
+        if _cached is not None and (getattr(_cached,"VERSION",None) != MODEL112_CODE_VERSION or
+                os.path.normcase(os.path.dirname(os.path.dirname(os.path.abspath(getattr(_cached,"__file__",""))))) != os.path.normcase(_base)):
+            for _key in list(_sys.modules):
+                if _key == "model112_cfd" or _key.startswith("model112_cfd."):
+                    del _sys.modules[_key]
+        from model112_cfd import ui as _cfd_ui
+        return _cfd_ui.build(self, globals())
+    except Exception as error:
+        # Existing design/hydro tools remain accessible if CFD files are missing.
+        return r3_label(u"CFD chưa nạp được. Cài lại toàn bộ V22. Chi tiết: " + TEXT_TYPE(error))
+
+
+def v6_build_survey(self):
+    geometry = self.r3_original_build_survey_mode()
+    resistance = self.r3_build_resistance()
+    motion = self.v6_build_motion()
+    tabs = forms.TabControl()
+    for title, body in [(u"Hình học và thủy tĩnh",geometry),(u"Sức cản và chọn mẫu",resistance),(u"Khảo sát β và CFD",v7_build_cfd_tab(self)),(u"Chuyển động và gân nâng",motion)]:
+        page = forms.TabPage(Text=title); page.Content = body; tabs.Pages.Add(page)
+    self.r3_survey_tabs = tabs
+    root = forms.DynamicLayout(); root.Add(tabs,yscale=True); return root
+
+
+def v6_reset_document(self):
+    v6_old_reset_document(self)
+    if hasattr(self, "v6_motion_cases"):
+        self.v6_motion_cases = []; self.v6_refresh_motion()
+        self.v6_motion_status.Text = u"Đã đổi tài liệu. Nhập lại dữ liệu chuyển động với bộ tham số của tài liệu mới."
+    if hasattr(self, "v6_width_cases"):
+        self.v6_width_cases = []; self.v6_width_choice.DataStore = []
+        self.v6_width_summary.Text = u"Lập lại kế hoạch gân cho tài liệu hiện hành."
+
+
+def v6_set_hull_type(self, hull_type, reset=False):
+    result = v6_old_set_hull_type(self,hull_type,reset)
+    self.refresh_coordinate_feature_dropdown(); self.update_coordinate_extra_summary()
+    return result
+
+
+def v6_apply_shape(self, shape, mission_fields=None):
+    result = v6_old_apply_shape(self,shape,mission_fields)
+    self.refresh_coordinate_feature_dropdown(); self.update_coordinate_extra_summary()
+    return result
+
+
+def v6_after_change(self, key):
+    result = v6_old_after_change(self,key)
+    if "band_count" in key or "strake_count" in key:
+        self.refresh_coordinate_feature_dropdown(); self.update_coordinate_extra_summary()
+    return result
+
+
+# Bind plain Python callbacks after the original .NET subclass is declared.
+Model112Form.r3_original_build_survey_mode = Model112Form.build_survey_mode
+Model112Form.r3_original_numeric_changed = Model112Form.on_numeric_changed
+Model112Form.r3_original_slider_changed = Model112Form.on_slider_changed
+Model112Form.build_survey_mode = r3_build_survey_mode
+Model112Form.on_reset = r3_on_reset
+Model112Form.on_numeric_changed = r3_on_numeric_changed
+Model112Form.on_slider_changed = r3_on_slider_changed
+for _r3_name in ["r3_build_resistance","r3_check_resistance_type","r3_read_mission","r3_res_error",
+                 "r3_res_single","r3_res_batch","r3_res_tick","r3_res_stop","r3_res_refresh",
+                 "r3_res_selected","r3_res_draw","r3_res_recheck","r3_res_export",
+                 "r3_rebuild_parameters","r3_apply_control_state","r3_on_hull_type_changed",
+                 "r3_clear_reports","r3_set_hull_type","r3_reset_document","r3_on_closed"]:
+    setattr(Model112Form,_r3_name,globals()[_r3_name])
+for _r3_name in ["create_preview","on_generate_final","on_generate_survey",
+                 "on_calculate_hydro_single","on_calculate_hydro_range","on_calculate_survey_hydro",
+                 "on_create_linesplan_source","on_create_linesplan_all","on_make_linesplan_2d","on_make_linesplan_export"]:
+    setattr(Model112Form,_r3_name,r3_locked_operation(getattr(Model112Form,_r3_name)))
+
+
+for _r4_name in ["r4_build_tools","r4_build_beta_link","r4_on_beta_link","r4_after_change",
+                 "r4_check_lines","r4_create_lines","r4_create_surfaces","r4_save_shape","r4_open_shape"]:
+    setattr(Model112Form,_r4_name,globals()[_r4_name])
+
+for _r5_name in ["r5_build_bulwark_options","r5_build_qa","r5_select_strake","r5_bulwark_changed",
+                 "r5_bulwark_visibility","r5_apply_shape","r5_apply_preset","r5_check_closed",
+                 "r5_clear_comb","r5_draw_comb","r5_generate_action","r5_load_trial_mission",
+                 "r5_load_trial_hull","r5_trial_solver"]:
+    setattr(Model112Form,_r5_name,globals()[_r5_name])
+Model112Form.build_footer=r5_build_footer
+
+
+for _r6_name in ['r6_build_bands', 'r6_select_band', 'r6_toggle_height', 'r4_build_beta_link', 'r6_build_lifting', 'r6_toggle_bow', 'r3_apply_control_state', 'r4_after_change', 'r5_apply_preset', 'r4_check_lines', 'r3_build_resistance', 'r6_axis_changed', 'r6_sync_axes', 'r6_toggle_advanced', 'r6_toggle_details', 'r6_clear_results', 'r6_render_table', 'r3_res_batch', 'r3_res_refresh', 'r5_trial_solver']:
+    setattr(Model112Form,_r6_name,globals()[_r6_name])
+
+
+r7_old_form_init=Model112Form.__init__
+r7_old_create_preview=Model112Form.create_preview
+r7_old_preview_params=Model112Form.build_preview_params
+for _r7_name in ['r7_build_resize', 'r7_options_changed', 'r7_message', 'r7_cancel_pending', 'r7_reset_resize_state', 'r7_form_init', 'r7_queue_length', 'r7_length_tick', 'r7_flush_length', 'r7_control_changed', 'r3_on_numeric_changed', 'r3_on_slider_changed', 'r3_check_resistance_type', 'r5_apply_shape', 'r3_set_hull_type', 'r3_reset_document', 'r3_on_closed', 'r7_create_preview', 'r7_build_preview_params', 'r3_apply_control_state']:
+    setattr(Model112Form,_r7_name,globals()[_r7_name])
+Model112Form.__init__=r7_form_init
+Model112Form.create_preview=r7_create_preview
+Model112Form.build_preview_params=r7_build_preview_params
+for _r7_action in ["on_generate_final","on_create_linesplan_source","on_make_linesplan_2d","on_make_linesplan_export",
+                   "on_create_linesplan_all","on_create_coordinate_table","on_calculate_hydro_single",
+                   "on_calculate_hydro_range","on_calculate_survey_hydro","on_generate_survey"]:
+    setattr(Model112Form,_r7_action,r7_guard_action(getattr(Model112Form,_r7_action)))
+
+# V21-R6: keep the four original modes; adapt only the requested interfaces.
+v6_old_build_linesplan = Model112Form.build_linesplan_mode
+v6_old_build_hydro = Model112Form.build_hydrostatic_mode
+v6_old_hydro_signature = Model112Form.get_hydro_signature
+v6_old_hydro_single = Model112Form.on_calculate_hydro_single
+v6_old_hydro_range = Model112Form.on_calculate_hydro_range
+v6_old_hydro_formatter = format_hydrostatic_result
+v6_old_reset_document = Model112Form.r3_reset_document
+v6_old_set_hull_type = Model112Form.r3_set_hull_type
+v6_old_apply_shape = Model112Form.r5_apply_shape
+v6_old_after_change = Model112Form.r4_after_change
+v6_old_resistance = p112_resistance
+
+for _v6_method in [
+    'v6_add_all_coordinate_columns','v6_hydro_load','v6_invalidate_hydro','v6_load_changed',
+    'v6_mission_changed','v6_density_changed','v6_copy_mission_load','v6_toggle_batch','v6_render_result',
+    'v6_result_selected','v6_trial_example','v6_motion_fields','v6_build_motion','v6_import_motion',
+    'v6_refresh_motion','v6_clear_motion','v6_export_motion','v6_load_lifting_seed',
+    'v6_make_width_study','v6_apply_width_case','v6_export_width_study']:
+    setattr(Model112Form, _v6_method, globals()[_v6_method])
+Model112Form.refresh_coordinate_feature_dropdown = v6_refresh_coordinate_features
+Model112Form.update_coordinate_extra_summary = v6_coordinate_summary
+Model112Form.on_add_coordinate_column = v6_add_coordinate_column
+Model112Form.build_linesplan_mode = v6_build_linesplan
+Model112Form.build_hydrostatic_mode = v6_build_hydro
+Model112Form.get_hydro_signature = v6_hydro_signature
+Model112Form.on_calculate_hydro_single = v6_calculate_hydro_single
+Model112Form.on_calculate_hydro_range = v6_calculate_hydro_range
+Model112Form.build_survey_mode = v6_build_survey
+Model112Form.r3_build_resistance = v6_build_resistance
+Model112Form.r3_read_mission = v6_read_mission
+Model112Form.r3_res_refresh = v6_res_refresh
+Model112Form.r6_render_table = v6_render_case_table
+Model112Form.r5_trial_solver = v6_trial_solver
+Model112Form.r3_reset_document = v6_reset_document
+Model112Form.r3_set_hull_type = v6_set_hull_type
+Model112Form.r5_apply_shape = v6_apply_shape
+Model112Form.r4_after_change = v6_after_change
+p112_resistance = v6_resistance
+format_hydrostatic_report_table = v6_format_hydro_table
+format_hydrostatic_result = v6_format_hydro_single
+HYDRO_EXPORT_FIELDS = HYDRO_EXPORT_FIELDS + V6_HYDRO_EXTRA_FIELDS
+
+
 DOCUMENT_MONITOR_KEY = "MODEL_112_ACTIVE_DOCUMENT_MONITOR"
 
 
@@ -25701,6 +30977,7 @@ def attach_model112_document_monitor():
             if getattr(form, "_active_doc_serial", None) == serial:
                 return
             form._active_doc_serial = serial
+            form.r3_reset_document()
             form.preview_timer.Stop()
             form._hidden_preview_final_ids = []
             form._hidden_linesplan_source_ids = []
@@ -25758,6 +31035,13 @@ def show_model_112_interface(
         FORM_STICKY_KEY,
         None
     )
+    if existing_form is not None and getattr(existing_form,"r3_code_version",None) != R3_VERSION:
+        try:
+            existing_form.Close()
+        except Exception:
+            pass
+        sc.sticky.pop(FORM_STICKY_KEY,None)
+        existing_form = None
     if existing_form is not None:
         try:
             if hasattr(existing_form, "main_pages"):
